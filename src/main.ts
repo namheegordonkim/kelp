@@ -11,11 +11,10 @@ const CARDS: Record<string, { cost: number; short: string; text: string }> = {
   Mill: { cost: 4, short: "+1 per 3 plain levels", text: "Permanent: +1 yield per turn for every 3 development levels on the plains around this settlement." },
   House: { cost: 2, short: "+1 population", text: "+1 population now: one more card each turn, and one more yield consumed each turn." },
   Granary: { cost: 3, short: "Growth +2", text: "Permanent: population grows by 2 instead of 1 at the end of a round. One per settlement." },
-  "Crop Rotation": { cost: 0, short: "Swap 2 cards", text: "Swap up to 2 cards in your hand for new draws." },
 };
 
 // A settlement's deck: the base cards plus the production cards each surrounding hex adds; all counts are placeholders.
-const BASE_CARDS = ["House", "Granary", "Crop Rotation"];
+const BASE_CARDS = ["House", "Granary"];
 const TERRAIN_CARDS: Record<string, string[]> = {
   plain: ["Farm", "Farm", "Mill"],
   mountain: ["Mine", "Mine"],
@@ -89,9 +88,6 @@ const G = {
   current: -1,
   selectedVertex: -1,
   picked: -1,
-  swaps: 0,
-  // Hand positions marked for Crop Rotation, swapped together when the player confirms.
-  swapMarks: [] as number[],
   // Global action cards held, the card picked from them, and its target: a hex for Survey, a hand position for Reform or Guild.
   globalHand: [] as string[],
   globalPicked: -1,
@@ -317,12 +313,11 @@ new p5((p: p5) => {
     const detailsY = handY + 6 + policyRowH;
     const cardsY = handY + 62 + policyRowH;
 
-    // What is waiting for confirmation: a capital corner, Crop Rotation marks, a global card, or a settlement corner.
+    // What is waiting for confirmation: a capital corner, a global card, or a settlement corner.
     // While something waits, the action row shows Cancel and a confirm button. Otherwise it shows Play turn, which plays
     // every settlement's selected cards and then resolves the turn; the player overrides only by changing selections.
     let pending = "";
     if (G.phase === "found" && G.selectedVertex >= 0) pending = "capital";
-    else if (G.phase === "play" && G.swaps > 0) pending = "swap";
     else if (G.phase === "play" && globalName !== "") pending = "global";
     else if (G.phase === "play" && G.selectedVertex >= 0) pending = "found";
     const cancelW = pending !== "" ? rowW * 0.34 : 0;
@@ -478,17 +473,13 @@ new p5((p: p5) => {
       if (justPressed && overResult) {
         G.selectedVertex = -1;
         G.picked = -1;
-        G.swaps = 0;
-        G.swapMarks = [];
         G.globalPicked = -1;
         G.globalTarget = -1;
       }
     } else if (justPressed && overCancel) {
-      // Cancel drops the selection; for Crop Rotation it keeps every card.
+      // Cancel drops the selection.
       G.selectedVertex = -1;
       G.picked = -1;
-      G.swaps = 0;
-      G.swapMarks = [];
       G.globalPicked = -1;
       G.globalTarget = -1;
     } else if (justPressed && overConfirm) {
@@ -513,13 +504,6 @@ new p5((p: p5) => {
         // Founding a settlement, the capital included, rewards a choice of global action cards.
         G.phase = "reward";
         G.offerReason = "Capital founded";
-      } else if (pending === "swap" && st && G.swapMarks.length > 0) {
-        // Crop Rotation: discard the marked cards and draw as many replacements.
-        for (const i of [...G.swapMarks].sort((a, b) => b - a)) st.discard.push(...st.hand.splice(i, 1));
-        st.toDraw += G.swapMarks.length;
-        st.selected = [];
-        G.swaps = 0;
-        G.swapMarks = [];
       } else if (pending === "global" && globalReason === "") {
         // Global action cards are used once and leave the global hand.
         if (globalName === "Survey") G.tiles[G.globalTarget].level += 1;
@@ -563,22 +547,18 @@ new p5((p: p5) => {
         G.playQueue = G.settlements.map((s, i) => i);
         G.endTurnPending = true;
       }
-    } else if (justPressed && G.phase === "play" && G.swaps === 0 && overGlobal >= 0) {
+    } else if (justPressed && G.phase === "play" && overGlobal >= 0) {
       // Tapping a global card selects it, and tapping it again deselects it; the Use button uses it.
       G.globalPicked = G.globalPicked === overGlobal ? -1 : overGlobal;
       G.globalTarget = -1;
       G.picked = -1;
       G.selectedVertex = -1;
-    } else if (justPressed && G.phase === "play" && st && G.swaps === 0 && overPolicy >= 0) {
+    } else if (justPressed && G.phase === "play" && st && overPolicy >= 0) {
       // Local governance: switching a settlement's policy is free at any time and reselects its cards.
       st.policy = policyNames[overPolicy];
       st.replan = true;
     } else if (justPressed && G.phase === "play" && st && overCard >= 0) {
-      if (G.swaps > 0) {
-        // Crop Rotation: tapping marks or unmarks a card, up to the number allowed.
-        if (G.swapMarks.includes(overCard)) G.swapMarks = G.swapMarks.filter((i) => i !== overCard);
-        else if (G.swapMarks.length < G.swaps) G.swapMarks.push(overCard);
-      } else if (globalName === "Reform" || globalName === "Guild") {
+      if (globalName === "Reform" || globalName === "Guild") {
         // Reform and Guild target a card in the hand.
         G.globalTarget = G.globalTarget === overCard ? -1 : overCard;
       } else {
@@ -590,10 +570,10 @@ new p5((p: p5) => {
         G.globalPicked = -1;
         G.globalTarget = -1;
       }
-    } else if (justPressed && overMap && G.swaps === 0 && globalName === "Survey") {
+    } else if (justPressed && overMap && globalName === "Survey") {
       // Survey targets a hex.
       G.globalTarget = hoveredTile;
-    } else if (justPressed && overMap && G.swaps === 0 && (G.phase === "found" || G.phase === "play")) {
+    } else if (justPressed && overMap && (G.phase === "found" || G.phase === "play")) {
       // A tap on a settlement shows its hand; a tap on an empty corner selects it for founding; elsewhere clears.
       const owner = G.settlements.findIndex((s) => s.vertex === hoveredVertex);
       if (owner >= 0) G.current = owner;
@@ -603,17 +583,12 @@ new p5((p: p5) => {
       G.globalTarget = -1;
     }
 
-    // Play the selected cards of every queued settlement. Crop Rotation needs the player's choices, so Play turn skips it.
+    // Play the selected cards of every queued settlement.
     for (const i of G.playQueue) {
       const s = G.settlements[i];
-      let rotate = false;
       for (const h of [...s.selected].sort((a, b) => b - a)) {
         const card = s.hand[h];
         if (!card || (card.name === "Granary" && s.granary)) continue;
-        if (card.name === "Crop Rotation") {
-          if (G.endTurnPending) continue;
-          rotate = true;
-        }
         G.pool -= CARDS[card.name].cost;
         if (CARD_TERRAINS[card.name]) G.tiles[card.tile].level += 1;
         if (card.name === "Mill") s.mills += 1;
@@ -624,7 +599,6 @@ new p5((p: p5) => {
       }
       s.selected = [];
       if (i === G.current) G.picked = -1;
-      if (rotate && i === G.current) G.swaps = Math.min(2, s.hand.length);
     }
     G.playQueue = [];
 
@@ -710,7 +684,7 @@ new p5((p: p5) => {
     G.settlements.forEach((s, i) => {
       for (const h of s.selected) {
         const card = s.hand[h];
-        if (!card || card.name === "Crop Rotation") continue;
+        if (!card) continue;
         plannedCost += CARDS[card.name].cost;
         if (CARD_TERRAINS[card.name]) plannedLevels[card.tile] += 1;
         if (card.name === "Mill") plannedMills[i] += 1;
@@ -895,8 +869,6 @@ new p5((p: p5) => {
       details = "Tap a land corner to preview it as your capital. Its deck comes from the hexes around it.";
       if (G.selectedVertex >= 0) details = `Found your capital here, free. Deck: ${deckText}.`;
       else if (previewVertex >= 0) details = `Deck here: ${deckText}.`;
-    } else if (G.swaps > 0) {
-      details = `Crop Rotation: tap up to ${G.swaps} card${G.swaps > 1 ? "s" : ""} to mark them, then press Swap, or Keep all.`;
     } else if (G.globalPicked >= 0 && G.globalPicked < G.globalHand.length) {
       const name = G.globalHand[G.globalPicked];
       let target = "";
@@ -946,21 +918,14 @@ new p5((p: p5) => {
           short = `${arrow} ${t.terrain}, level ${t.level}`;
         }
         const x = shownX + i * (shownW + gap);
-        // Raise selected cards (green outline), cards marked for Crop Rotation, and a global card's target card.
+        // Raise selected cards (green outline) and a global card's target card.
         // The card whose details are shown has a thin white outline, and the card under the pointer lifts slightly.
-        const marked = G.swaps > 0 && G.swapMarks.includes(i);
-        const chosen = G.swaps === 0 && cur.selected.includes(i);
+        const chosen = cur.selected.includes(i);
         const globalCardTarget = G.globalPicked >= 0 && (G.globalHand[G.globalPicked] === "Reform" || G.globalHand[G.globalPicked] === "Guild") && i === G.globalTarget;
-        const y = cardsY + (chosen || marked || globalCardTarget ? -10 : i === overCard ? -4 : 0);
+        const y = cardsY + (chosen || globalCardTarget ? -10 : i === overCard ? -4 : 0);
         if (globalCardTarget) {
           p.stroke(200, 160, 255);
           p.strokeWeight(3);
-        } else if (marked) {
-          p.stroke(90, 170, 250);
-          p.strokeWeight(3);
-        } else if (G.swaps > 0) {
-          p.stroke(90, 170, 250, 110);
-          p.strokeWeight(1);
         } else if (chosen) {
           p.stroke(110, 210, 130);
           p.strokeWeight(3);
@@ -1096,20 +1061,14 @@ new p5((p: p5) => {
     // while something waits for confirmation, Play turn otherwise. Large touch targets that darken while pressed.
     let pendingNow = "";
     if (G.phase === "found" && G.selectedVertex >= 0) pendingNow = "capital";
-    else if (G.phase === "play" && G.swaps > 0) pendingNow = "swap";
     else if (G.phase === "play" && G.globalPicked >= 0 && G.globalPicked < G.globalHand.length) pendingNow = "global";
     else if (G.phase === "play" && G.selectedVertex >= 0) pendingNow = "found";
     let confirmLabel = `Play turn  ${plannedChange >= 0 ? "+" : ""}${plannedChange}`;
     let confirmOk = G.phase === "play";
-    let cancelLabel = "Cancel";
     if (G.phase === "found") confirmLabel = "Choose a corner first";
     if (pendingNow === "capital") {
       confirmLabel = "Found capital here";
       confirmOk = true;
-    } else if (pendingNow === "swap") {
-      confirmLabel = `Swap ${G.swapMarks.length}`;
-      confirmOk = G.swapMarks.length > 0;
-      cancelLabel = "Keep all";
     } else if (pendingNow === "global") {
       confirmLabel = `Use ${G.globalHand[G.globalPicked]}`;
       confirmOk = globalReason === "" && globalName === G.globalHand[G.globalPicked];
@@ -1126,7 +1085,7 @@ new p5((p: p5) => {
       p.fill(overCancel && p.mouseIsPressed ? 48 : 64, overCancel && p.mouseIsPressed ? 54 : 72, overCancel && p.mouseIsPressed ? 66 : 88);
       p.rect(rowX, rowY, shownCancelW, rowH, 10);
       p.fill(225);
-      p.text(cancelLabel, rowX + shownCancelW / 2, rowY + rowH / 2);
+      p.text("Cancel", rowX + shownCancelW / 2, rowY + rowH / 2);
     }
     if (!confirmOk) p.fill(60, 66, 78);
     else if (overConfirm && p.mouseIsPressed) p.fill(36, 92, 170);
