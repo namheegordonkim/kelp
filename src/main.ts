@@ -3,9 +3,27 @@ import p5 from "p5";
 declare const BUILD_ID: string;
 
 // Card definitions. Playing a card pays its cost from the global pool immediately.
-const CARDS: Record<string, { cost: number; text: string }> = {
-  Farm: { cost: 1, text: "+1 yield per turn" },
+const CARDS: Record<string, { cost: number; short: string; text: string }> = {
+  Farm: { cost: 1, short: "+1 yield per turn", text: "+1 yield per turn. Develops a free plain or lake tile next to this settlement." },
+  House: { cost: 2, short: "+1 population", text: "+1 population now: one more card each turn, and one more yield consumed each turn." },
+  Harvest: { cost: 0, short: "+3 yield now", text: "+3 yield to the pool now." },
+  Granary: { cost: 3, short: "Growth +2", text: "Permanent: population grows by 2 instead of 1 at the end of a round. One per settlement." },
+  Mill: { cost: 4, short: "+1 per 3 Farms", text: "Permanent: +1 yield per turn for every 3 Farms in this settlement." },
+  Road: { cost: 2, short: "+1 per link", text: "Permanent: +1 yield per turn for each other settlement it connects to." },
+  "Crop Rotation": { cost: 0, short: "Swap 2 cards", text: "Swap up to 2 cards in your hand for new draws." },
 };
+
+// The farming town's starting deck; the counts are placeholders.
+const START_DECK = ["Farm", "Farm", "Farm", "Farm", "Farm", "House", "House", "Harvest", "Harvest", "Granary", "Mill", "Road", "Crop Rotation"];
+
+const TERRAIN_COLORS: Record<string, number[]> = {
+  plain: [112, 150, 80],
+  lake: [70, 125, 180],
+  forest: [42, 84, 56],
+  mountain: [118, 112, 106],
+};
+
+const DIRECTIONS = [[1, 0], [1, -1], [0, -1], [-1, 0], [-1, 1], [0, 1]];
 
 // The whole game lives in this one object; every frame reads input, updates it, and draws it.
 // Economy values are placeholders from the opening example in the notes: the pool starts at 10,
@@ -13,8 +31,11 @@ const CARDS: Record<string, { cost: number; text: string }> = {
 const G = {
   radius: 3,
   size: 30,
-  tiles: [] as { q: number; r: number }[],
+  tiles: [] as { q: number; r: number; terrain: string; farm: boolean }[],
   selected: -1,
+  picked: -1,
+  swaps: 0,
+  drawCount: 0,
   wasPressed: false,
   phase: "found" as "found" | "play" | "met" | "missed",
   ante: 1,
@@ -27,20 +48,23 @@ const G = {
   // The capital, once founded; assumed to be a farming town for now.
   capital: null as null | {
     tile: number;
-    type: string;
     population: number;
     baseYield: number;
-    farms: number;
+    mills: number;
+    granary: boolean;
+    roads: number;
     drawPile: string[];
     hand: string[];
     discard: string[];
   },
-  needDraw: false,
 };
 
 for (let q = -G.radius; q <= G.radius; q++) {
   for (let r = -G.radius; r <= G.radius; r++) {
-    if (Math.abs(q + r) <= G.radius) G.tiles.push({ q, r });
+    if (Math.abs(q + r) > G.radius) continue;
+    const roll = Math.random();
+    const terrain = roll < 0.5 ? "plain" : roll < 0.62 ? "lake" : roll < 0.82 ? "forest" : "mountain";
+    G.tiles.push({ q, r, terrain, farm: false });
   }
 }
 
@@ -55,8 +79,27 @@ new p5((p: p5) => {
 
   p.draw = () => {
     const c = G.capital;
-    const yieldPerTurn = c ? c.baseYield + c.farms : 0;
+    const farms = G.tiles.filter((t) => t.farm).length;
+    const otherSettlements = 0; // Only the capital exists so far.
+    const yieldPerTurn = c ? c.baseYield + farms + c.mills * Math.floor(farms / 3) + c.roads * otherSettlements : 0;
     const net = c ? yieldPerTurn - c.population : 0;
+    const growth = c && c.granary ? 2 : 1;
+
+    // Free farmland: plain or lake tiles next to the capital that have no Farm yet.
+    const freeFarmland: number[] = [];
+    if (c) {
+      for (const [dq, dr] of DIRECTIONS) {
+        const i = G.tiles.findIndex((t) => t.q === G.tiles[c.tile].q + dq && t.r === G.tiles[c.tile].r + dr);
+        if (i >= 0 && !G.tiles[i].farm && (G.tiles[i].terrain === "plain" || G.tiles[i].terrain === "lake")) freeFarmland.push(i);
+      }
+    }
+
+    // Why a card cannot be played right now; cards not listed here can always be played.
+    const reasons: Record<string, string> = {
+      Farm: freeFarmland.length > 0 ? "" : "No free plain or lake tile next to this settlement.",
+      Granary: c && c.granary ? "This settlement already has a Granary." : "",
+      Road: otherSettlements > 0 ? "" : "No other settlement to connect yet.",
+    };
 
     // Layout: a side panel in landscape, as in Balatro, and a top panel in portrait.
     // The hand sits along the bottom of the remaining area, and the map gets the rest.
@@ -66,11 +109,12 @@ new p5((p: p5) => {
     const mapX = landscape ? panelW : 0;
     const mapY = landscape ? 0 : panelH;
     const mapW = p.width - mapX;
-    const handH = 128;
+    const handH = 178;
     const handY = p.height - handH;
-    const mapH = handY - mapY;
+    // The top 30 pixels of the map area hold the info line, so the hexes sit below it.
+    const mapH = handY - mapY - 30;
     const cx = mapX + mapW / 2;
-    const cy = mapY + mapH / 2;
+    const cy = mapY + 30 + mapH / 2;
     G.size = Math.min((mapW * 0.9) / ((2 * G.radius + 1) * Math.sqrt(3)), (mapH * 0.85) / (3 * G.radius + 2));
 
     // Panel blocks, stacked top to bottom: quota, yield held, stats, and the End turn button.
@@ -83,13 +127,13 @@ new p5((p: p5) => {
     const buttonY = statsY + 56 + 10;
     const buttonH = 52;
 
-    // Hand layout: cards side by side, centred, shrinking when the hand is large.
+    // Hand layout: a details line above the cards, then the cards side by side, shrinking when the hand is large.
     const handSize = c ? c.hand.length : 0;
     const gap = 8;
-    const cardH = 104;
+    const cardH = 110;
     const cardW = Math.min(80, (mapW - 24 - (handSize - 1) * gap) / Math.max(1, handSize));
     const cardsX = mapX + (mapW - (handSize * cardW + (handSize - 1) * gap)) / 2;
-    const cardsY = handY + 8;
+    const cardsY = handY + 52;
 
     // Input: poll the pointer and act only on the frame it goes down.
     const justPressed = p.mouseIsPressed && !G.wasPressed;
@@ -99,7 +143,7 @@ new p5((p: p5) => {
     let overCard = -1;
     for (let i = 0; i < handSize; i++) {
       const x = cardsX + i * (cardW + gap);
-      if (p.mouseX >= x && p.mouseX <= x + cardW && p.mouseY >= cardsY && p.mouseY <= cardsY + cardH) overCard = i;
+      if (p.mouseX >= x && p.mouseX <= x + cardW && p.mouseY >= cardsY - 12 && p.mouseY <= cardsY + cardH) overCard = i;
     }
 
     // Pointer position to axial hex coordinates, with cube rounding.
@@ -121,61 +165,89 @@ new p5((p: p5) => {
     // Update.
     if (justPressed && (G.phase === "met" || G.phase === "missed")) {
       if (G.phase === "met" && c) {
-        // The quota is paid and the surplus carries over; excess yield grows the population by 1.
+        // The quota is paid and the surplus carries over; excess yield grows the population and a shortfall shrinks it.
         G.pool -= G.quota;
-        if (net > 0) c.population += 1;
+        if (net > 0) c.population += growth;
+        else if (net < 0) c.population = Math.max(1, c.population - 1);
         G.round += 1;
         G.turn = 1;
-        G.needDraw = true;
+        G.drawCount = c.population;
         G.phase = "play";
       } else {
         G.capital = null;
+        for (const t of G.tiles) t.farm = false;
         G.pool = G.startPool;
         G.round = 1;
         G.turn = 1;
         G.selected = -1;
         G.phase = "found";
       }
+      G.picked = -1;
+      G.swaps = 0;
     } else if (justPressed && G.phase === "found" && hovered >= 0) {
       // Found the capital on the chosen tile; its deck starts in the discard pile and is shuffled on the first draw.
       G.capital = {
         tile: hovered,
-        type: "Farming town",
         population: 5,
         baseYield: 10,
-        farms: 0,
+        mills: 0,
+        granary: false,
+        roads: 0,
         drawPile: [],
         hand: [],
-        discard: Array(10).fill("Farm"),
+        discard: [...START_DECK],
       };
       G.selected = hovered;
       G.phase = "play";
-      G.needDraw = true;
+      G.drawCount = 5;
     } else if (justPressed && G.phase === "play" && c && overButton) {
-      G.pool += net;
-      c.discard.push(...c.hand);
-      c.hand = [];
-      if (G.turn < G.turnsPerRound) {
-        G.turn += 1;
-        G.needDraw = true;
+      if (G.swaps > 0) {
+        G.swaps = 0;
       } else {
-        G.phase = G.pool >= G.quota ? "met" : "missed";
+        G.pool += net;
+        c.discard.push(...c.hand);
+        c.hand = [];
+        G.picked = -1;
+        if (G.turn < G.turnsPerRound) {
+          G.turn += 1;
+          G.drawCount = c.population;
+        } else {
+          G.phase = G.pool >= G.quota ? "met" : "missed";
+        }
       }
     } else if (justPressed && G.phase === "play" && c && overCard >= 0) {
-      const name = c.hand[overCard];
-      G.pool -= CARDS[name].cost;
-      if (name === "Farm") c.farms += 1;
-      c.hand.splice(overCard, 1);
-      c.discard.push(name);
+      if (G.swaps > 0) {
+        // Crop Rotation: discard the tapped card and draw a replacement.
+        c.discard.push(...c.hand.splice(overCard, 1));
+        G.drawCount += 1;
+        G.swaps -= 1;
+        G.picked = -1;
+      } else if (G.picked !== overCard) {
+        // The first tap picks a card and shows its details; a second tap plays it.
+        G.picked = overCard;
+      } else if (!reasons[c.hand[overCard]]) {
+        const name = c.hand[overCard];
+        G.pool -= CARDS[name].cost;
+        if (name === "Farm") G.tiles[freeFarmland[0]].farm = true;
+        if (name === "House") c.population += 1;
+        if (name === "Harvest") G.pool += 3;
+        if (name === "Granary") c.granary = true;
+        if (name === "Mill") c.mills += 1;
+        if (name === "Road") c.roads += 1;
+        c.hand.splice(overCard, 1);
+        c.discard.push(name);
+        if (name === "Crop Rotation") G.swaps = Math.min(2, c.hand.length);
+        G.picked = -1;
+      }
     } else if (justPressed && hovered >= 0) {
       G.selected = hovered;
+      G.picked = -1;
     }
 
-    // Draw a hand: one card per unit of population, reshuffling the discard pile when the draw pile runs out.
+    // Draw cards waiting to be drawn, reshuffling the discard pile when the draw pile runs out.
     const d = G.capital;
-    if (d && G.needDraw) {
-      G.needDraw = false;
-      for (let i = 0; i < d.population; i++) {
+    if (d && G.drawCount > 0) {
+      for (let i = 0; i < G.drawCount; i++) {
         if (d.drawPile.length === 0) {
           d.drawPile = d.discard;
           d.discard = [];
@@ -187,9 +259,10 @@ new p5((p: p5) => {
         const card = d.drawPile.pop();
         if (card) d.hand.push(card);
       }
+      G.drawCount = 0;
     }
 
-    // Draw the map.
+    // Draw the map: terrain colours, Farms as striped fields, the capital in gold, and the hovered tile brighter.
     p.background(24, 32, 42);
     p.stroke(30);
     p.strokeWeight(1);
@@ -197,15 +270,22 @@ new p5((p: p5) => {
       const t = G.tiles[i];
       const x = cx + G.size * Math.sqrt(3) * (t.q + t.r / 2);
       const y = cy + G.size * 1.5 * t.r;
-      if (d && i === d.tile) p.fill(205, 160, 70);
-      else if (i === hovered) p.fill(80, 125, 90);
-      else p.fill(55, 95, 68);
+      let col = TERRAIN_COLORS[t.terrain];
+      if (t.farm) col = [196, 176, 86];
+      if (d && i === d.tile) col = [205, 160, 70];
+      const lift = i === hovered ? 25 : 0;
+      p.fill(col[0] + lift, col[1] + lift, col[2] + lift);
       p.beginShape();
       for (let k = 0; k < 6; k++) {
         const a = (Math.PI / 180) * (60 * k - 30);
         p.vertex(x + G.size * Math.cos(a), y + G.size * Math.sin(a));
       }
       p.endShape(p.CLOSE);
+      if (t.farm) {
+        p.stroke(150, 128, 52);
+        for (let k = -1; k <= 1; k++) p.line(x - G.size * 0.5, y + k * G.size * 0.3, x + G.size * 0.5, y + k * G.size * 0.3);
+        p.stroke(30);
+      }
     }
 
     // Outline the selected hex last so its neighbours do not cover the outline.
@@ -237,7 +317,8 @@ new p5((p: p5) => {
       const lh = 38;
       const above = y - G.size - lh - 4;
       const ly = above >= mapY + 4 ? above : y + G.size + 4;
-      p.fill(18, 24, 34, 235);
+      // Translucent, so the tiles under the label stay visible.
+      p.fill(18, 24, 34, 180);
       p.rect(x - lw / 2, ly, lw, lh, 6);
       p.textAlign(p.CENTER, p.TOP);
       p.textSize(12);
@@ -247,13 +328,25 @@ new p5((p: p5) => {
       p.text(`Yield ${yieldPerTurn} per turn`, x, ly + 20);
     }
 
+    // Map info line: terrain and farmland near the hovered tile while choosing, the selection afterwards.
     p.noStroke();
     p.fill(225);
     p.textSize(14);
     p.textAlign(p.LEFT, p.TOP);
     let info = "Choose a tile for your capital.";
-    if (d && G.selected === d.tile) info = "Capital: farming town";
-    else if (s) info = `Hex (${s.q}, ${s.r})`;
+    if (G.phase === "found" && hovered >= 0) {
+      const h = G.tiles[hovered];
+      let nearby = 0;
+      for (const [dq, dr] of DIRECTIONS) {
+        const n = G.tiles.find((t) => t.q === h.q + dq && t.r === h.r + dr);
+        if (n && (n.terrain === "plain" || n.terrain === "lake")) nearby += 1;
+      }
+      info = `${h.terrain}: ${nearby} plain or lake tiles next to it`;
+    } else if (d && G.selected === d.tile) {
+      info = `Capital, farming town: ${freeFarmland.length} free farmland`;
+    } else if (s) {
+      info = `${s.terrain}${s.farm ? " with a Farm" : ""}`;
+    }
     p.text(info, mapX + 12, mapY + 10);
 
     // Draw the hand area, laid out again because this frame's update may have changed the hand.
@@ -262,31 +355,52 @@ new p5((p: p5) => {
     const shownX = mapX + (mapW - (shownSize * shownW + (shownSize - 1) * gap)) / 2;
     p.fill(19, 26, 36);
     p.rect(mapX, handY, mapW, handH);
-    p.textAlign(p.CENTER, p.CENTER);
-    p.textSize(14);
-    p.fill(170);
-    if (G.phase === "found") p.text("Tap a tile to found your capital, a farming town.", mapX + mapW / 2, handY + handH / 2);
-    else if (d && shownSize === 0) p.text("No cards left this turn.", mapX + mapW / 2, handY + handH / 2);
+
+    // Details line: what the picked card does, or what to do next.
+    let details = "Tap a card to see what it does; tap it again to play it.";
+    if (G.phase === "found") details = "Tap a tile to found your capital, a farming town.";
+    else if (G.swaps > 0) details = `Crop Rotation: tap up to ${G.swaps} more card${G.swaps > 1 ? "s" : ""} to swap, or press Keep the rest.`;
+    else if (d && G.picked >= 0 && G.picked < shownSize) {
+      const name = d.hand[G.picked];
+      details = `${name}, cost ${CARDS[name].cost}: ${CARDS[name].text} ${reasons[name] ? reasons[name] : "Tap again to play."}`;
+    } else if (d && shownSize === 0) details = "No cards left this turn.";
+    p.fill(205);
+    p.textSize(12);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(details, mapX + 12, handY + 6, mapW - 24, 34);
+
     for (let i = 0; i < shownSize; i++) {
       const name = d ? d.hand[i] : "";
+      const blocked = !!reasons[name];
       const x = shownX + i * (shownW + gap);
-      // Lift the card under the pointer, and more while it is pressed.
-      const y = cardsY + (i === overCard ? (p.mouseIsPressed ? -10 : -5) : 0);
-      p.fill(238, 228, 204);
+      // Raise the picked card, and the card under the pointer slightly.
+      const y = cardsY + (i === G.picked ? -10 : i === overCard ? -4 : 0);
+      if (i === G.picked) {
+        p.stroke(255);
+        p.strokeWeight(2);
+      } else if (G.swaps > 0) {
+        p.stroke(90, 170, 250);
+        p.strokeWeight(2);
+      } else {
+        p.noStroke();
+      }
+      if (blocked) p.fill(150, 146, 138);
+      else p.fill(238, 228, 204);
       p.rect(x, y, shownW, cardH, 8);
-      p.fill(230, 180, 60);
+      p.noStroke();
+      p.fill(blocked ? 170 : 230, blocked ? 150 : 180, blocked ? 110 : 60);
       p.circle(x + 14, y + 14, 22);
       p.fill(40);
       p.textSize(13);
       p.textAlign(p.CENTER, p.CENTER);
       p.text(`${CARDS[name].cost}`, x + 14, y + 14);
-      p.textSize(15);
-      p.text(name, x + shownW / 2, y + 40);
-      p.fill(80);
-      p.textSize(11);
       p.textAlign(p.CENTER, p.TOP);
-      p.text(CARDS[name].text, x + 6, y + 58, shownW - 12, cardH - 62);
+      p.text(name, x + 4, y + 30, shownW - 8, 36);
+      p.fill(blocked ? 60 : 80);
+      p.textSize(11);
+      p.text(CARDS[name].short, x + 5, y + 68, shownW - 10, cardH - 72);
     }
+    p.noStroke();
     p.fill(120);
     p.textSize(11);
     p.textAlign(p.LEFT, p.BOTTOM);
@@ -334,7 +448,8 @@ new p5((p: p5) => {
     p.textSize(32);
     p.textAlign(p.LEFT, p.TOP);
     p.text(`${G.pool}`, bx + 16, yieldY + 28);
-    p.fill(110, 210, 130);
+    if (net >= 0) p.fill(110, 210, 130);
+    else p.fill(240, 140, 120);
     p.textSize(16);
     p.textAlign(p.RIGHT, p.BASELINE);
     p.text(`${net >= 0 ? "+" : ""}${net} per turn`, bx + bw - 12, yieldY + 56);
@@ -373,7 +488,10 @@ new p5((p: p5) => {
     p.fill(enabled ? 255 : 150);
     p.textSize(20);
     p.textAlign(p.CENTER, p.CENTER);
-    p.text(G.phase === "found" ? "Choose a tile first" : `End turn  ${net >= 0 ? "+" : ""}${net}`, bx + bw / 2, buttonY + buttonH / 2);
+    let label = `End turn  ${net >= 0 ? "+" : ""}${net}`;
+    if (G.phase === "found") label = "Choose a tile first";
+    else if (G.swaps > 0) label = "Keep the rest";
+    p.text(label, bx + bw / 2, buttonY + buttonH / 2);
 
     // Round result: dim the screen and state the outcome in words as well as colour.
     if (G.phase === "met" || G.phase === "missed") {
@@ -395,7 +513,10 @@ new p5((p: p5) => {
       p.text(`Held ${G.pool} of ${G.quota}.`, x + w / 2, y + 56);
       if (G.phase === "met" && d) {
         p.text(`Surplus ${G.pool - G.quota} carries over.`, x + w / 2, y + 78);
-        p.text(net > 0 ? `Population grows to ${d.population + 1}.` : "No excess yield, so no growth.", x + w / 2, y + 100);
+        let change = "No excess yield, so no growth.";
+        if (net > 0) change = `Population grows to ${d.population + growth}.`;
+        else if (net < 0) change = `Shortfall: population shrinks to ${Math.max(1, d.population - 1)}.`;
+        p.text(change, x + w / 2, y + 100);
       } else {
         p.text("The game is over.", x + w / 2, y + 78);
       }
