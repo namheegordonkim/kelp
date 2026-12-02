@@ -1,0 +1,11 @@
+node_modules/
+dist/
+
+# Private research notes and their Skena tooling stay out of the public repository.
+AGENTS.md
+settlement-decks.canvas
+settlement-decks/
+platform-debate/
+skena.py
+.mcp.json
+.vscode/
