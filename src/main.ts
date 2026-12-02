@@ -48,6 +48,13 @@ const GLOBAL_CARDS: Record<string, { text: string; target: string }> = {
 };
 const GLOBAL_HAND_SIZE = 3;
 
+// Local governance policies: what each settlement's automatic card selection maximizes. Switching is free at any time.
+const POLICIES: Record<string, string> = {
+  Quota: "Quota policy: selects cards that pay back before this round's quota is checked.",
+  Growth: "Growth policy: invests for the next two rounds, adding Houses and a Granary while the settlement stays in surplus.",
+  Manual: "Manual policy: selects nothing; you choose the cards.",
+};
+
 // The whole game lives in this one object; every frame reads input, updates it, and draws it.
 // Economy values are placeholders: the pool starts at 10, the capital starts with population 5 and base yield 10,
 // later settlements start with population 2 and base yield 4, and the quota of 30 makes idling fail.
@@ -71,7 +78,14 @@ const G = {
     hand: { name: string; tile: number }[];
     discard: { name: string; tile: number }[];
     toDraw: number;
+    // The local policy, the hand positions selected to play, and whether the optimizer should select again.
+    policy: string;
+    selected: number[];
+    replan: boolean;
   }[],
+  // Settlements whose selected cards are played this frame, and an End turn waiting for those plays to take effect.
+  playQueue: [] as number[],
+  endTurnPending: false,
   current: -1,
   selectedVertex: -1,
   picked: -1,
@@ -277,9 +291,17 @@ new p5((p: p5) => {
     const rowX = landscape ? bx : mapX + 12;
     const rowW = landscape ? bw : mapW - 24;
     const rowY = landscape ? statsY + 56 + 10 : p.height - rowH - 18;
+    // The local policy selector sits at the top of the hand area in portrait and below the action row in landscape.
     // In landscape the hand area also leaves room below the cards for the build and deck labels.
-    const handH = landscape ? 194 : 178;
+    const policyRowH = landscape ? 0 : 36;
+    const handH = (landscape ? 194 : 178) + policyRowH;
     const handY = landscape ? p.height - handH : rowY - 8 - handH;
+    const policyX = landscape ? bx : mapX + 12;
+    const policyY = landscape ? rowY + rowH + 12 : handY + 6;
+    const policyW = landscape ? bw : mapW - 24;
+    const policyH = landscape ? 36 : 28;
+    const policyNames = Object.keys(POLICIES);
+    const segmentW = (policyW - (policyNames.length - 1) * 6) / policyNames.length;
     // The top 30 pixels of the map area hold the info line, so the hexes sit below it.
     const mapH = handY - mapY - 30;
     const cx = mapX + mapW / 2;
@@ -292,17 +314,19 @@ new p5((p: p5) => {
     const cardH = 110;
     const cardW = Math.min(80, (mapW - 24 - (handSize - 1) * gap) / Math.max(1, handSize));
     const cardsX = mapX + (mapW - (handSize * cardW + (handSize - 1) * gap)) / 2;
-    const cardsY = handY + 62;
+    const detailsY = handY + 6 + policyRowH;
+    const cardsY = handY + 62 + policyRowH;
 
-    // What is waiting for confirmation: a capital corner, Crop Rotation marks, a global card, a picked card, or a settlement corner.
-    // While something waits, the action row shows Cancel and a confirm button; otherwise it shows End turn.
+    // What is waiting for confirmation: a capital corner, Crop Rotation marks, a global card, or a settlement corner.
+    // While something waits, the action row shows Cancel and a confirm button. Otherwise it shows End turn, which plays
+    // every settlement's selected cards first, and, when the current settlement has a selection, a Play button for it now.
     let pending = "";
     if (G.phase === "found" && G.selectedVertex >= 0) pending = "capital";
     else if (G.phase === "play" && G.swaps > 0) pending = "swap";
     else if (G.phase === "play" && globalName !== "") pending = "global";
-    else if (G.phase === "play" && st && G.picked >= 0 && G.picked < st.hand.length) pending = "card";
     else if (G.phase === "play" && G.selectedVertex >= 0) pending = "found";
-    const cancelW = pending !== "" ? rowW * 0.34 : 0;
+    else if (G.phase === "play" && st && st.selected.length > 0) pending = "selection";
+    const cancelW = pending === "selection" ? rowW * 0.42 : pending !== "" ? rowW * 0.34 : 0;
     const confirmX = pending !== "" ? rowX + cancelW + 8 : rowX;
     const confirmW = rowW - (confirmX - rowX);
 
@@ -356,6 +380,11 @@ new p5((p: p5) => {
       if (p.mouseX >= x && p.mouseX <= x + slotW && p.mouseY >= slotsY && p.mouseY <= slotsY + slotH) overGlobal = i;
     }
     const overMap = p.mouseX >= mapX && p.mouseY >= mapY && p.mouseY < handY;
+    let overPolicy = -1;
+    for (let i = 0; i < policyNames.length; i++) {
+      const x = policyX + i * (segmentW + 6);
+      if (p.mouseX >= x && p.mouseX <= x + segmentW && p.mouseY >= policyY && p.mouseY <= policyY + policyH) overPolicy = i;
+    }
     let overCard = -1;
     for (let i = 0; i < handSize; i++) {
       const x = cardsX + i * (cardW + gap);
@@ -386,6 +415,24 @@ new p5((p: p5) => {
     if (Math.abs(rq - fq) > Math.abs(rr - fr) && Math.abs(rq - fq) > Math.abs(rs - fs)) rq = -rr - rs;
     else if (Math.abs(rr - fr) > Math.abs(rs - fs)) rr = -rq - rs;
     const hoveredTile = overMap ? G.tiles.findIndex((t) => t.q === rq && t.r === rr) : -1;
+
+    // An End turn waits one frame for its card plays, so this frame's yields include them; then the turn resolves.
+    if (G.endTurnPending) {
+      G.endTurnPending = false;
+      G.pool += totalNet;
+      for (const s of G.settlements) {
+        s.discard.push(...s.hand);
+        s.hand = [];
+        s.selected = [];
+      }
+      G.picked = -1;
+      if (G.turn < G.turnsPerRound + G.extraTurns) {
+        G.turn += 1;
+        for (const s of G.settlements) s.toDraw = s.population;
+      } else {
+        G.phase = G.pool >= G.quota ? "met" : "missed";
+      }
+    }
 
     // Update. Taps only select; the action row's confirm button carries out the selected action.
     if (G.phase === "reward") {
@@ -437,6 +484,9 @@ new p5((p: p5) => {
         G.globalPicked = -1;
         G.globalTarget = -1;
       }
+    } else if (justPressed && overCancel && pending === "selection") {
+      // Play the current settlement's selected cards now.
+      G.playQueue = [G.current];
     } else if (justPressed && overCancel) {
       // Cancel drops the selection; for Crop Rotation it keeps every card.
       G.selectedVertex = -1;
@@ -458,6 +508,9 @@ new p5((p: p5) => {
           hand: [],
           discard: [],
           toDraw: 5,
+          policy: "Quota",
+          selected: [],
+          replan: false,
         });
         G.current = G.settlements.length - 1;
         G.selectedVertex = -1;
@@ -468,6 +521,7 @@ new p5((p: p5) => {
         // Crop Rotation: discard the marked cards and draw as many replacements.
         for (const i of [...G.swapMarks].sort((a, b) => b - a)) st.discard.push(...st.hand.splice(i, 1));
         st.toDraw += G.swapMarks.length;
+        st.selected = [];
         G.swaps = 0;
         G.swapMarks = [];
       } else if (pending === "global" && globalReason === "") {
@@ -475,22 +529,15 @@ new p5((p: p5) => {
         if (globalName === "Survey") G.tiles[G.globalTarget].level += 1;
         if (globalName === "Charter") G.charter = true;
         if (globalName === "Overtime") G.extraTurns += 1;
-        if (globalName === "Reform" && st) st.hand.splice(G.globalTarget, 1);
+        if (globalName === "Reform" && st) {
+          st.hand.splice(G.globalTarget, 1);
+          st.replan = true;
+          G.picked = -1;
+        }
         if (globalName === "Guild" && st) st.discard.push({ ...st.hand[G.globalTarget] });
         G.globalHand.splice(G.globalPicked, 1);
         G.globalPicked = -1;
         G.globalTarget = -1;
-      } else if (pending === "card" && st && !reasons[st.hand[G.picked].name]) {
-        const card = st.hand[G.picked];
-        G.pool -= CARDS[card.name].cost;
-        if (CARD_TERRAINS[card.name]) G.tiles[card.tile].level += 1;
-        if (card.name === "Mill") st.mills += 1;
-        if (card.name === "House") st.population += 1;
-        if (card.name === "Granary") st.granary = true;
-        st.hand.splice(G.picked, 1);
-        st.discard.push(card);
-        if (card.name === "Crop Rotation") G.swaps = Math.min(2, st.hand.length);
-        G.picked = -1;
       } else if (pending === "found" && routeFound) {
         // Global action: found a settlement and build its road route; its deck comes from the hexes around its corner.
         G.pool -= foundTotal;
@@ -507,23 +554,18 @@ new p5((p: p5) => {
           hand: [],
           discard: [],
           toDraw: 2,
+          policy: "Quota",
+          selected: [],
+          replan: false,
         });
         G.current = G.settlements.length - 1;
         G.selectedVertex = -1;
         G.phase = "reward";
         G.offerReason = "Settlement founded";
-      } else if (pending === "" && G.phase === "play") {
-        G.pool += totalNet;
-        for (const s of G.settlements) {
-          s.discard.push(...s.hand);
-          s.hand = [];
-        }
-        if (G.turn < G.turnsPerRound + G.extraTurns) {
-          G.turn += 1;
-          for (const s of G.settlements) s.toDraw = s.population;
-        } else {
-          G.phase = G.pool >= G.quota ? "met" : "missed";
-        }
+      } else if ((pending === "" || pending === "selection") && G.phase === "play") {
+        // End turn: every settlement plays its selected cards, then the turn resolves on the next frame.
+        G.playQueue = G.settlements.map((s, i) => i);
+        G.endTurnPending = true;
       }
     } else if (justPressed && G.phase === "play" && G.swaps === 0 && overGlobal >= 0) {
       // Tapping a global card selects it, and tapping it again deselects it; the Use button uses it.
@@ -531,6 +573,10 @@ new p5((p: p5) => {
       G.globalTarget = -1;
       G.picked = -1;
       G.selectedVertex = -1;
+    } else if (justPressed && G.phase === "play" && st && G.swaps === 0 && overPolicy >= 0) {
+      // Local governance: switching a settlement's policy is free at any time and reselects its cards.
+      st.policy = policyNames[overPolicy];
+      st.replan = true;
     } else if (justPressed && G.phase === "play" && st && overCard >= 0) {
       if (G.swaps > 0) {
         // Crop Rotation: tapping marks or unmarks a card, up to the number allowed.
@@ -540,8 +586,10 @@ new p5((p: p5) => {
         // Reform and Guild target a card in the hand.
         G.globalTarget = G.globalTarget === overCard ? -1 : overCard;
       } else {
-        // Tapping a card selects it, and tapping it again deselects it; the Play button plays it.
-        G.picked = G.picked === overCard ? -1 : overCard;
+        // Tapping a card shows its details and adds it to or removes it from the selection; cards that cannot be played stay out.
+        G.picked = overCard;
+        if (st.selected.includes(overCard)) st.selected = st.selected.filter((i) => i !== overCard);
+        else if (!reasons[st.hand[overCard].name]) st.selected.push(overCard);
         G.selectedVertex = -1;
         G.globalPicked = -1;
         G.globalTarget = -1;
@@ -558,6 +606,31 @@ new p5((p: p5) => {
       G.globalPicked = -1;
       G.globalTarget = -1;
     }
+
+    // Play the selected cards of every queued settlement. Crop Rotation needs the player's choices, so End turn skips it.
+    for (const i of G.playQueue) {
+      const s = G.settlements[i];
+      let rotate = false;
+      for (const h of [...s.selected].sort((a, b) => b - a)) {
+        const card = s.hand[h];
+        if (!card || (card.name === "Granary" && s.granary)) continue;
+        if (card.name === "Crop Rotation") {
+          if (G.endTurnPending) continue;
+          rotate = true;
+        }
+        G.pool -= CARDS[card.name].cost;
+        if (CARD_TERRAINS[card.name]) G.tiles[card.tile].level += 1;
+        if (card.name === "Mill") s.mills += 1;
+        if (card.name === "House") s.population += 1;
+        if (card.name === "Granary") s.granary = true;
+        s.hand.splice(h, 1);
+        s.discard.push(card);
+      }
+      s.selected = [];
+      if (i === G.current) G.picked = -1;
+      if (rotate && i === G.current) G.swaps = Math.min(2, s.hand.length);
+    }
+    G.playQueue = [];
 
     // A new reward draws 3 different global cards at random.
     if (G.phase === "reward" && G.offer.length === 0) {
@@ -594,8 +667,68 @@ new p5((p: p5) => {
         const card = s.drawPile.pop();
         if (card) s.hand.push(card);
       }
+      if (s.toDraw > 0) s.replan = true;
       s.toDraw = 0;
     }
+
+    // Local governance: every settlement whose hand or policy changed selects its cards automatically.
+    // A card is worth its yield gain per turn over the policy's horizon minus its cost: Quota counts the turns left
+    // in this round, and Growth adds two more rounds. A development gains +1 per turn for every settlement around its hex.
+    // Growth also adds Houses while the settlement stays in surplus, and a Granary while it has excess yield.
+    const turnsLeft = G.turnsPerRound + G.extraTurns - G.turn + 1;
+    G.settlements.forEach((s, i) => {
+      if (!s.replan) return;
+      s.replan = false;
+      s.selected = [];
+      if (s.policy === "Manual") return;
+      const horizon = s.policy === "Growth" ? turnsLeft + 2 * G.turnsPerRound : turnsLeft;
+      const around = G.vertices[s.vertex].tiles;
+      let plainLevels = around.filter((t) => G.tiles[t].terrain === "plain").reduce((a, t) => a + G.tiles[t].level, 0);
+      let surplus = (yields[i] ?? 0) - s.population;
+      for (let h = 0; h < s.hand.length; h++) {
+        const card = s.hand[h];
+        if (!CARD_TERRAINS[card.name]) continue;
+        const gain = G.settlements.filter((o) => G.vertices[o.vertex].tiles.includes(card.tile)).length;
+        if (gain * horizon - CARDS[card.name].cost > 0) {
+          s.selected.push(h);
+          surplus += 1;
+          if (G.tiles[card.tile].terrain === "plain") plainLevels += 1;
+        }
+      }
+      for (let h = 0; h < s.hand.length; h++) {
+        const name = s.hand[h].name;
+        if (name === "Mill" && Math.floor(plainLevels / 3) * horizon - CARDS.Mill.cost > 0) s.selected.push(h);
+        if (s.policy === "Growth" && name === "House" && surplus - 1 >= 1) {
+          s.selected.push(h);
+          surplus -= 1;
+        }
+        if (s.policy === "Growth" && name === "Granary" && !s.granary && surplus > 0 && !s.selected.some((x) => s.hand[x].name === "Granary")) s.selected.push(h);
+      }
+    });
+
+    // The planned outcome of End turn: every settlement plays its selected cards, then yields are paid.
+    const plannedLevels = G.tiles.map((t) => t.level);
+    const plannedMills = G.settlements.map((s) => s.mills);
+    const plannedPopulation = G.settlements.map((s) => s.population);
+    let plannedCost = 0;
+    G.settlements.forEach((s, i) => {
+      for (const h of s.selected) {
+        const card = s.hand[h];
+        if (!card || card.name === "Crop Rotation") continue;
+        plannedCost += CARDS[card.name].cost;
+        if (CARD_TERRAINS[card.name]) plannedLevels[card.tile] += 1;
+        if (card.name === "Mill") plannedMills[i] += 1;
+        if (card.name === "House") plannedPopulation[i] += 1;
+      }
+    });
+    const plannedNet = G.settlements.reduce((a, s, i) => {
+      const around = G.vertices[s.vertex].tiles;
+      const levels = around.reduce((b, t) => b + plannedLevels[t], 0);
+      const plainLevels = around.filter((t) => G.tiles[t].terrain === "plain").reduce((b, t) => b + plannedLevels[t], 0);
+      const linked = network[s.vertex] >= 0 ? networkSizes[network[s.vertex]] - 1 : 0;
+      return a + s.baseYield + levels + plannedMills[i] * Math.floor(plainLevels / 3) + linked - plannedPopulation[i];
+    }, 0);
+    const plannedChange = plannedNet - plannedCost;
 
     // Draw the map: terrain hexes, then roads and the planned route, then corners and settlements.
     p.background(24, 32, 42);
@@ -760,7 +893,8 @@ new p5((p: p5) => {
     p.rect(mapX, handY, mapW, p.height - handY);
 
     // Details line: what the selection would do, or what to do next.
-    let details = "Tap a card to select it, then press Play. Tap a settlement for its hand, or a corner to found a new one.";
+    let details = "Tap a settlement for its hand, or a corner to found a new one.";
+    if (cur) details = `${POLICIES[cur.policy]} Tap cards to change the selection; End turn plays every settlement's selected cards.`;
     if (G.phase === "found") {
       details = "Tap a land corner to preview it as your capital. Its deck comes from the hexes around it.";
       if (G.selectedVertex >= 0) details = `Found your capital here, free. Deck: ${deckText}.`;
@@ -780,14 +914,15 @@ new p5((p: p5) => {
       const name = cur.hand[G.picked].name;
       const target = CARD_TERRAINS[name] ? cur.hand[G.picked].tile : -1;
       const where = target >= 0 ? ` Source: the outlined ${G.tiles[target].terrain}, level ${G.tiles[target].level}, around ${settlementsAround[target]} settlement${settlementsAround[target] === 1 ? "" : "s"}.` : "";
-      details = `${name}, cost ${CARDS[name].cost}: ${CARDS[name].text}${where}${reasons[name] ? ` ${reasons[name]}` : ""}`;
+      const status = reasons[name] ? ` ${reasons[name]}` : cur.selected.includes(G.picked) ? " Selected." : " Not selected.";
+      details = `${name}, cost ${CARDS[name].cost}: ${CARDS[name].text}${where}${status}`;
     } else if (cur && cur.hand.length === 0) {
       details = "No cards left in this settlement's hand this turn.";
     }
     p.fill(205);
     p.textSize(12);
     p.textAlign(p.LEFT, p.TOP);
-    p.text(details, mapX + 12, handY + 6, mapW - 24, 48);
+    p.text(details, mapX + 12, detailsY, mapW - 24, 48);
 
     if (cur) {
       // Lay the cards out again, because this frame's update may have changed the hand.
@@ -815,14 +950,13 @@ new p5((p: p5) => {
           short = `${arrow} ${t.terrain}, level ${t.level}`;
         }
         const x = shownX + i * (shownW + gap);
-        // Raise the picked card and cards marked for Crop Rotation, and the card under the pointer slightly.
+        // Raise selected cards (green outline), cards marked for Crop Rotation, and a global card's target card.
+        // The card whose details are shown has a thin white outline, and the card under the pointer lifts slightly.
         const marked = G.swaps > 0 && G.swapMarks.includes(i);
+        const chosen = G.swaps === 0 && cur.selected.includes(i);
         const globalCardTarget = G.globalPicked >= 0 && (G.globalHand[G.globalPicked] === "Reform" || G.globalHand[G.globalPicked] === "Guild") && i === G.globalTarget;
-        const y = cardsY + (i === G.picked || marked || globalCardTarget ? -10 : i === overCard ? -4 : 0);
-        if (i === G.picked) {
-          p.stroke(255);
-          p.strokeWeight(2);
-        } else if (globalCardTarget) {
+        const y = cardsY + (chosen || marked || globalCardTarget ? -10 : i === overCard ? -4 : 0);
+        if (globalCardTarget) {
           p.stroke(200, 160, 255);
           p.strokeWeight(3);
         } else if (marked) {
@@ -830,6 +964,12 @@ new p5((p: p5) => {
           p.strokeWeight(3);
         } else if (G.swaps > 0) {
           p.stroke(90, 170, 250, 110);
+          p.strokeWeight(1);
+        } else if (chosen) {
+          p.stroke(110, 210, 130);
+          p.strokeWeight(3);
+        } else if (i === G.picked) {
+          p.stroke(255);
           p.strokeWeight(1);
         } else {
           p.noStroke();
@@ -868,8 +1008,9 @@ new p5((p: p5) => {
 
     // Quota block: one bar layers the yield held now (solid blue), the yield after the next End turn (light green,
     // or red where the next turn loses yield), and the quota (a red marker). The labels above use the same colours.
+    // "Next turn" is the planned outcome of End turn, after every settlement plays its selected cards.
     const met = G.pool >= G.quota;
-    const nextPool = G.pool + totalNet;
+    const nextPool = G.pool + plannedChange;
     p.fill(18, 24, 34);
     p.rect(bx, quotaY, bw, quotaH, 10);
     p.fill(170);
@@ -887,9 +1028,9 @@ new p5((p: p5) => {
     p.text(`${G.pool}`, bx + 16, quotaY + 28);
     p.textSize(14);
     p.textAlign(p.RIGHT, p.TOP);
-    if (totalNet >= 0) p.fill(110, 210, 130);
+    if (plannedChange >= 0) p.fill(110, 210, 130);
     else p.fill(240, 140, 120);
-    p.text(`Next turn ${nextPool} (${totalNet >= 0 ? "+" : ""}${totalNet})`, bx + bw - 12, quotaY + 30);
+    p.text(`Next turn ${nextPool} (${plannedChange >= 0 ? "+" : ""}${plannedChange})`, bx + bw - 12, quotaY + 30);
     p.fill(240, 110, 90);
     p.text(`Quota ${G.quota} by turn ${G.turnsPerRound + G.extraTurns}`, bx + bw - 12, quotaY + 48);
 
@@ -940,15 +1081,30 @@ new p5((p: p5) => {
       p.text(cells[i][1], x + cellW / 2, statsY + 24);
     }
 
+    // Local policy selector for the current settlement; the active policy is filled green.
+    if (cur && G.phase === "play") {
+      p.textSize(13);
+      p.textAlign(p.CENTER, p.CENTER);
+      for (let i = 0; i < policyNames.length; i++) {
+        const x = policyX + i * (segmentW + 6);
+        const active = cur.policy === policyNames[i];
+        if (active) p.fill(110, 210, 130);
+        else p.fill(45, 55, 72);
+        p.rect(x, policyY, segmentW, policyH, 8);
+        p.fill(active ? 20 : 200);
+        p.text(policyNames[i], x + segmentW / 2, policyY + policyH / 2);
+      }
+    }
+
     // Action row, laid out again for this frame's state: Cancel and a confirm button that names the action and its cost
     // while something waits for confirmation, End turn otherwise. Large touch targets that darken while pressed.
     let pendingNow = "";
     if (G.phase === "found" && G.selectedVertex >= 0) pendingNow = "capital";
     else if (G.phase === "play" && G.swaps > 0) pendingNow = "swap";
     else if (G.phase === "play" && G.globalPicked >= 0 && G.globalPicked < G.globalHand.length) pendingNow = "global";
-    else if (G.phase === "play" && cur && G.picked >= 0 && G.picked < cur.hand.length) pendingNow = "card";
     else if (G.phase === "play" && G.selectedVertex >= 0) pendingNow = "found";
-    let confirmLabel = `End turn  ${totalNet >= 0 ? "+" : ""}${totalNet}`;
+    else if (G.phase === "play" && cur && cur.selected.length > 0) pendingNow = "selection";
+    let confirmLabel = `End turn  ${plannedChange >= 0 ? "+" : ""}${plannedChange}`;
     let confirmOk = G.phase === "play";
     let cancelLabel = "Cancel";
     if (G.phase === "found") confirmLabel = "Choose a corner first";
@@ -962,21 +1118,22 @@ new p5((p: p5) => {
     } else if (pendingNow === "global") {
       confirmLabel = `Use ${G.globalHand[G.globalPicked]}`;
       confirmOk = globalReason === "" && globalName === G.globalHand[G.globalPicked];
-    } else if (pendingNow === "card" && cur) {
-      const name = cur.hand[G.picked].name;
-      confirmLabel = `Play ${name}${CARDS[name].cost > 0 ? `  −${CARDS[name].cost}` : ""}`;
-      confirmOk = !reasons[name];
+    } else if (pendingNow === "selection" && cur) {
+      // Play the current settlement's selection now, or end the turn, which plays every settlement's selection.
+      const cost = cur.selected.reduce((a, h) => a + (cur.hand[h] ? CARDS[cur.hand[h].name].cost : 0), 0);
+      cancelLabel = `Play ${cur.selected.length}${cost > 0 ? `  −${cost}` : ""}`;
     } else if (pendingNow === "found") {
       confirmLabel = `Found settlement  −${foundTotal}`;
       confirmOk = routeFound;
     }
-    const shownCancelW = pendingNow !== "" ? rowW * 0.34 : 0;
+    const shownCancelW = pendingNow === "selection" ? rowW * 0.42 : pendingNow !== "" ? rowW * 0.34 : 0;
     const shownConfirmX = pendingNow !== "" ? rowX + shownCancelW + 8 : rowX;
     const shownConfirmW = rowW - (shownConfirmX - rowX);
     p.textSize(17);
     p.textAlign(p.CENTER, p.CENTER);
     if (pendingNow !== "") {
-      p.fill(overCancel && p.mouseIsPressed ? 48 : 64, overCancel && p.mouseIsPressed ? 54 : 72, overCancel && p.mouseIsPressed ? 66 : 88);
+      if (pendingNow === "selection") p.fill(overCancel && p.mouseIsPressed ? 50 : 66, overCancel && p.mouseIsPressed ? 110 : 140, overCancel && p.mouseIsPressed ? 70 : 90);
+      else p.fill(overCancel && p.mouseIsPressed ? 48 : 64, overCancel && p.mouseIsPressed ? 54 : 72, overCancel && p.mouseIsPressed ? 66 : 88);
       p.rect(rowX, rowY, shownCancelW, rowH, 10);
       p.fill(225);
       p.text(cancelLabel, rowX + shownCancelW / 2, rowY + rowH / 2);
