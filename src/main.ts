@@ -38,6 +38,16 @@ const TERRAIN_COLORS: Record<string, number[]> = {
 const FOUND_COST = 15;
 const ROAD_COST = 3;
 
+// Global action cards: one-time consumables, offered after founding a settlement and after surviving a round.
+const GLOBAL_CARDS: Record<string, { text: string; target: string }> = {
+  Survey: { text: "+1 level to a hex with one of your settlements on its corners.", target: "hex" },
+  Charter: { text: "Your next settlement has no founding cost; its roads still cost.", target: "" },
+  Overtime: { text: "One extra turn this round.", target: "" },
+  Reform: { text: "Permanently remove a card from this settlement's deck.", target: "card" },
+  Guild: { text: "Add a copy of a production card to this settlement's deck.", target: "card" },
+};
+const GLOBAL_HAND_SIZE = 3;
+
 // The whole game lives in this one object; every frame reads input, updates it, and draws it.
 // Economy values are placeholders: the pool starts at 10, the capital starts with population 5 and base yield 10,
 // later settlements start with population 2 and base yield 4, and the quota of 30 makes idling fail.
@@ -68,8 +78,18 @@ const G = {
   swaps: 0,
   // Hand positions marked for Crop Rotation, swapped together when the player confirms.
   swapMarks: [] as number[],
+  // Global action cards held, the card picked from them, and its target: a hex for Survey, a hand position for Reform or Guild.
+  globalHand: [] as string[],
+  globalPicked: -1,
+  globalTarget: -1,
+  // A pending reward: up to 3 offered global cards, the one picked, and why they are offered.
+  offer: [] as string[],
+  offerPicked: -1,
+  offerReason: "",
+  charter: false,
+  extraTurns: 0,
   wasPressed: false,
-  phase: "found" as "found" | "play" | "met" | "missed",
+  phase: "found" as "found" | "play" | "reward" | "met" | "missed",
   round: 1,
   turn: 1,
   turnsPerRound: 3,
@@ -221,12 +241,22 @@ new p5((p: p5) => {
       }
     }
     const newSegments = route.filter((i) => !G.edges[i].road).length;
-    const foundTotal = FOUND_COST + newSegments * roadCost;
+    // A Charter waives the founding cost of the next settlement; its roads still cost.
+    const foundTotal = (G.charter ? 0 : FOUND_COST) + newSegments * roadCost;
 
     const st = G.current >= 0 ? G.settlements[G.current] : null;
     const reasons: Record<string, string> = {
       Granary: st && st.granary ? "This settlement already has a Granary." : "",
     };
+
+    // The picked global card and, until its target is valid, what the player still has to do.
+    const globalName = G.globalPicked >= 0 && G.globalPicked < G.globalHand.length ? G.globalHand[G.globalPicked] : "";
+    const cardTarget = st && G.globalTarget >= 0 && G.globalTarget < st.hand.length ? st.hand[G.globalTarget] : null;
+    let globalReason = "";
+    if (globalName === "Survey" && !(G.globalTarget >= 0 && G.globalTarget < G.tiles.length && settlementsAround[G.globalTarget] > 0)) globalReason = "Tap a hex with one of your settlements on its corners.";
+    if (globalName === "Charter" && G.charter) globalReason = "A Charter is already waiting for your next settlement.";
+    if ((globalName === "Reform" || globalName === "Guild") && !cardTarget) globalReason = "Tap a card in this settlement's hand.";
+    if (globalName === "Guild" && cardTarget && !CARD_TERRAINS[cardTarget.name]) globalReason = "Guild copies production cards only: Farm, Fish, Mine, or Lumber.";
 
     // Layout: a side panel in landscape, as in Balatro, and a top panel in portrait.
     // The action row ends the side panel in landscape and sits at the bottom of the screen in portrait, near the thumb.
@@ -264,11 +294,12 @@ new p5((p: p5) => {
     const cardsX = mapX + (mapW - (handSize * cardW + (handSize - 1) * gap)) / 2;
     const cardsY = handY + 62;
 
-    // What is waiting for confirmation: a capital corner, Crop Rotation marks, a picked card, or a settlement corner.
+    // What is waiting for confirmation: a capital corner, Crop Rotation marks, a global card, a picked card, or a settlement corner.
     // While something waits, the action row shows Cancel and a confirm button; otherwise it shows End turn.
     let pending = "";
     if (G.phase === "found" && G.selectedVertex >= 0) pending = "capital";
     else if (G.phase === "play" && G.swaps > 0) pending = "swap";
+    else if (G.phase === "play" && globalName !== "") pending = "global";
     else if (G.phase === "play" && st && G.picked >= 0 && G.picked < st.hand.length) pending = "card";
     else if (G.phase === "play" && G.selectedVertex >= 0) pending = "found";
     const cancelW = pending !== "" ? rowW * 0.34 : 0;
@@ -285,12 +316,45 @@ new p5((p: p5) => {
     const resultW = boxW - 40;
     const resultH = 48;
 
+    // Global hand: small cards in the map's top-right corner, one slot per card the hand can hold.
+    const slotW = 50;
+    const slotH = 66;
+    const slotsY = mapY + 34;
+    const slotsX = mapX + mapW - 12 - GLOBAL_HAND_SIZE * (slotW + 6) + 6;
+
+    // The reward box: the offered cards side by side, then Skip and Take.
+    const rewardW = Math.min(360, p.width - 24);
+    const rewardH = 280;
+    const rewardX = (p.width - rewardW) / 2;
+    const rewardY = p.height / 2 - rewardH / 2;
+    const offerW = (rewardW - 40 - 16) / 3;
+    const offerH = 150;
+    const offerY = rewardY + 52;
+    const skipX = rewardX + 20;
+    const skipW = (rewardW - 48) * 0.34;
+    const takeX = skipX + skipW + 8;
+    const takeW = rewardW - 40 - skipW - 8;
+    const choiceY = rewardY + rewardH - 64;
+    const choiceH = 48;
+
     // Input: poll the pointer and act only on the frame it goes down.
     const justPressed = p.mouseIsPressed && !G.wasPressed;
     G.wasPressed = p.mouseIsPressed;
     const overCancel = pending !== "" && p.mouseX >= rowX && p.mouseX <= rowX + cancelW && p.mouseY >= rowY && p.mouseY <= rowY + rowH;
     const overConfirm = p.mouseX >= confirmX && p.mouseX <= confirmX + confirmW && p.mouseY >= rowY && p.mouseY <= rowY + rowH;
     const overResult = p.mouseX >= resultX && p.mouseX <= resultX + resultW && p.mouseY >= resultY && p.mouseY <= resultY + resultH;
+    const overSkip = p.mouseX >= skipX && p.mouseX <= skipX + skipW && p.mouseY >= choiceY && p.mouseY <= choiceY + choiceH;
+    const overTake = p.mouseX >= takeX && p.mouseX <= takeX + takeW && p.mouseY >= choiceY && p.mouseY <= choiceY + choiceH;
+    let overOffer = -1;
+    for (let i = 0; i < G.offer.length; i++) {
+      const x = rewardX + 20 + i * (offerW + 8);
+      if (p.mouseX >= x && p.mouseX <= x + offerW && p.mouseY >= offerY && p.mouseY <= offerY + offerH) overOffer = i;
+    }
+    let overGlobal = -1;
+    for (let i = 0; i < G.globalHand.length; i++) {
+      const x = slotsX + i * (slotW + 6);
+      if (p.mouseX >= x && p.mouseX <= x + slotW && p.mouseY >= slotsY && p.mouseY <= slotsY + slotH) overGlobal = i;
+    }
     const overMap = p.mouseX >= mapX && p.mouseY >= mapY && p.mouseY < handY;
     let overCard = -1;
     for (let i = 0; i < handSize; i++) {
@@ -312,9 +376,30 @@ new p5((p: p5) => {
         }
       }
     }
+    // The hex under the pointer, for Survey's target: axial coordinates with cube rounding.
+    const fq = (Math.sqrt(3) / 3) * ux - uy / 3;
+    const fr = (2 / 3) * uy;
+    const fs = -fq - fr;
+    let rq = Math.round(fq);
+    let rr = Math.round(fr);
+    const rs = Math.round(fs);
+    if (Math.abs(rq - fq) > Math.abs(rr - fr) && Math.abs(rq - fq) > Math.abs(rs - fs)) rq = -rr - rs;
+    else if (Math.abs(rr - fr) > Math.abs(rs - fs)) rr = -rq - rs;
+    const hoveredTile = overMap ? G.tiles.findIndex((t) => t.q === rq && t.r === rr) : -1;
 
     // Update. Taps only select; the action row's confirm button carries out the selected action.
-    if (G.phase === "met" || G.phase === "missed") {
+    if (G.phase === "reward") {
+      // While a reward is offered, only the offered cards, Skip, and Take respond.
+      if (justPressed && overOffer >= 0) {
+        G.offerPicked = G.offerPicked === overOffer ? -1 : overOffer;
+      } else if (justPressed && (overSkip || (overTake && G.offerPicked >= 0 && G.globalHand.length < GLOBAL_HAND_SIZE))) {
+        if (overTake) G.globalHand.push(G.offer[G.offerPicked]);
+        G.offer = [];
+        G.offerPicked = -1;
+        G.offerReason = "";
+        G.phase = "play";
+      }
+    } else if (G.phase === "met" || G.phase === "missed") {
       if (!(justPressed && overResult)) {
         // While the round result shows, only its button responds.
       } else if (G.phase === "met") {
@@ -327,7 +412,10 @@ new p5((p: p5) => {
         });
         G.round += 1;
         G.turn = 1;
-        G.phase = "play";
+        G.extraTurns = 0;
+        // Surviving a round rewards a choice of global action cards.
+        G.phase = "reward";
+        G.offerReason = `Round ${G.round - 1} survived`;
       } else {
         G.settlements = [];
         for (const e of G.edges) e.road = false;
@@ -335,6 +423,9 @@ new p5((p: p5) => {
         G.pool = G.startPool;
         G.round = 1;
         G.turn = 1;
+        G.extraTurns = 0;
+        G.globalHand = [];
+        G.charter = false;
         G.current = -1;
         G.phase = "found";
       }
@@ -343,6 +434,8 @@ new p5((p: p5) => {
         G.picked = -1;
         G.swaps = 0;
         G.swapMarks = [];
+        G.globalPicked = -1;
+        G.globalTarget = -1;
       }
     } else if (justPressed && overCancel) {
       // Cancel drops the selection; for Crop Rotation it keeps every card.
@@ -350,6 +443,8 @@ new p5((p: p5) => {
       G.picked = -1;
       G.swaps = 0;
       G.swapMarks = [];
+      G.globalPicked = -1;
+      G.globalTarget = -1;
     } else if (justPressed && overConfirm) {
       if (pending === "capital" && canFound[G.selectedVertex]) {
         G.settlements.push({
@@ -366,13 +461,25 @@ new p5((p: p5) => {
         });
         G.current = G.settlements.length - 1;
         G.selectedVertex = -1;
-        G.phase = "play";
+        // Founding a settlement, the capital included, rewards a choice of global action cards.
+        G.phase = "reward";
+        G.offerReason = "Capital founded";
       } else if (pending === "swap" && st && G.swapMarks.length > 0) {
         // Crop Rotation: discard the marked cards and draw as many replacements.
         for (const i of [...G.swapMarks].sort((a, b) => b - a)) st.discard.push(...st.hand.splice(i, 1));
         st.toDraw += G.swapMarks.length;
         G.swaps = 0;
         G.swapMarks = [];
+      } else if (pending === "global" && globalReason === "") {
+        // Global action cards are used once and leave the global hand.
+        if (globalName === "Survey") G.tiles[G.globalTarget].level += 1;
+        if (globalName === "Charter") G.charter = true;
+        if (globalName === "Overtime") G.extraTurns += 1;
+        if (globalName === "Reform" && st) st.hand.splice(G.globalTarget, 1);
+        if (globalName === "Guild" && st) st.discard.push({ ...st.hand[G.globalTarget] });
+        G.globalHand.splice(G.globalPicked, 1);
+        G.globalPicked = -1;
+        G.globalTarget = -1;
       } else if (pending === "card" && st && !reasons[st.hand[G.picked].name]) {
         const card = st.hand[G.picked];
         G.pool -= CARDS[card.name].cost;
@@ -387,6 +494,7 @@ new p5((p: p5) => {
       } else if (pending === "found" && routeFound) {
         // Global action: found a settlement and build its road route; its deck comes from the hexes around its corner.
         G.pool -= foundTotal;
+        G.charter = false;
         for (const i of route) G.edges[i].road = true;
         G.settlements.push({
           vertex: G.selectedVertex,
@@ -402,35 +510,63 @@ new p5((p: p5) => {
         });
         G.current = G.settlements.length - 1;
         G.selectedVertex = -1;
+        G.phase = "reward";
+        G.offerReason = "Settlement founded";
       } else if (pending === "" && G.phase === "play") {
         G.pool += totalNet;
         for (const s of G.settlements) {
           s.discard.push(...s.hand);
           s.hand = [];
         }
-        if (G.turn < G.turnsPerRound) {
+        if (G.turn < G.turnsPerRound + G.extraTurns) {
           G.turn += 1;
           for (const s of G.settlements) s.toDraw = s.population;
         } else {
           G.phase = G.pool >= G.quota ? "met" : "missed";
         }
       }
+    } else if (justPressed && G.phase === "play" && G.swaps === 0 && overGlobal >= 0) {
+      // Tapping a global card selects it, and tapping it again deselects it; the Use button uses it.
+      G.globalPicked = G.globalPicked === overGlobal ? -1 : overGlobal;
+      G.globalTarget = -1;
+      G.picked = -1;
+      G.selectedVertex = -1;
     } else if (justPressed && G.phase === "play" && st && overCard >= 0) {
       if (G.swaps > 0) {
         // Crop Rotation: tapping marks or unmarks a card, up to the number allowed.
         if (G.swapMarks.includes(overCard)) G.swapMarks = G.swapMarks.filter((i) => i !== overCard);
         else if (G.swapMarks.length < G.swaps) G.swapMarks.push(overCard);
+      } else if (globalName === "Reform" || globalName === "Guild") {
+        // Reform and Guild target a card in the hand.
+        G.globalTarget = G.globalTarget === overCard ? -1 : overCard;
       } else {
         // Tapping a card selects it, and tapping it again deselects it; the Play button plays it.
         G.picked = G.picked === overCard ? -1 : overCard;
         G.selectedVertex = -1;
+        G.globalPicked = -1;
+        G.globalTarget = -1;
       }
+    } else if (justPressed && overMap && G.swaps === 0 && globalName === "Survey") {
+      // Survey targets a hex.
+      G.globalTarget = hoveredTile;
     } else if (justPressed && overMap && G.swaps === 0 && (G.phase === "found" || G.phase === "play")) {
       // A tap on a settlement shows its hand; a tap on an empty corner selects it for founding; elsewhere clears.
       const owner = G.settlements.findIndex((s) => s.vertex === hoveredVertex);
       if (owner >= 0) G.current = owner;
       G.selectedVertex = owner < 0 && hoveredVertex >= 0 && canFound[hoveredVertex] ? hoveredVertex : -1;
       G.picked = -1;
+      G.globalPicked = -1;
+      G.globalTarget = -1;
+    }
+
+    // A new reward draws 3 different global cards at random.
+    if (G.phase === "reward" && G.offer.length === 0) {
+      const names = Object.keys(GLOBAL_CARDS);
+      for (let j = names.length - 1; j > 0; j--) {
+        const k = Math.floor(Math.random() * (j + 1));
+        [names[j], names[k]] = [names[k], names[j]];
+      }
+      G.offer = names.slice(0, 3);
     }
 
     // New settlements build their deck from the hexes around them; every settlement draws the cards it is owed,
@@ -480,15 +616,19 @@ new p5((p: p5) => {
     }
 
     // Development levels at hex centres, and an outline on the hex the picked production card would develop.
+    // While Survey is picked, the hexes it may target are outlined faintly in violet and its target brightly.
     const pickedCard = st && G.picked >= 0 && G.picked < st.hand.length ? st.hand[G.picked] : null;
     const pickedTarget = pickedCard && CARD_TERRAINS[pickedCard.name] ? pickedCard.tile : -1;
+    const surveying = G.phase === "play" && G.globalPicked >= 0 && G.globalHand[G.globalPicked] === "Survey";
     for (let i = 0; i < G.tiles.length; i++) {
       const t = G.tiles[i];
       const x = cx + G.size * Math.sqrt(3) * (t.q + t.r / 2);
       const y = cy + G.size * 1.5 * t.r;
-      if (i === pickedTarget) {
+      if (i === pickedTarget || (surveying && settlementsAround[i] > 0)) {
         p.noFill();
-        p.stroke(255, 225, 120);
+        if (!surveying) p.stroke(255, 225, 120);
+        else if (i === G.globalTarget) p.stroke(200, 160, 255);
+        else p.stroke(200, 160, 255, 90);
         p.strokeWeight(3);
         p.beginShape();
         for (let k = 0; k < 6; k++) {
@@ -588,6 +728,33 @@ new p5((p: p5) => {
     else if (cur) info = `${G.current === 0 ? "Capital, " : ""}${cur.type}: pop ${cur.population}, yield ${yields[G.current] ?? 0} per turn`;
     p.text(info, mapX + 12, mapY + 8, mapW - 24, 22);
 
+    // Global hand: violet cards in the map's top-right corner, with empty slots showing the room left.
+    for (let i = 0; i < GLOBAL_HAND_SIZE; i++) {
+      const x = slotsX + i * (slotW + 6);
+      const name = G.globalHand[i] ?? "";
+      if (name === "") {
+        p.noFill();
+        p.stroke(255, 255, 255, 50);
+        p.strokeWeight(1);
+        p.rect(x, slotsY, slotW, slotH, 6);
+        continue;
+      }
+      const y = slotsY + (i === G.globalPicked ? 6 : 0);
+      if (i === G.globalPicked) {
+        p.stroke(255);
+        p.strokeWeight(2);
+      } else {
+        p.noStroke();
+      }
+      p.fill(92, 64, 150);
+      p.rect(x, y, slotW, slotH, 6);
+      p.noStroke();
+      p.fill(240, 230, 255);
+      p.textSize(10);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(name, x + slotW / 2, y + slotH / 2);
+    }
+
     // Draw the hand area.
     p.fill(19, 26, 36);
     p.rect(mapX, handY, mapW, p.height - handY);
@@ -600,9 +767,15 @@ new p5((p: p5) => {
       else if (previewVertex >= 0) details = `Deck here: ${deckText}.`;
     } else if (G.swaps > 0) {
       details = `Crop Rotation: tap up to ${G.swaps} card${G.swaps > 1 ? "s" : ""} to mark them, then press Swap, or Keep all.`;
+    } else if (G.globalPicked >= 0 && G.globalPicked < G.globalHand.length) {
+      const name = G.globalHand[G.globalPicked];
+      let target = "";
+      if (name === "Survey" && G.globalTarget >= 0 && G.globalTarget < G.tiles.length) target = ` Target: ${G.tiles[G.globalTarget].terrain}, level ${G.tiles[G.globalTarget].level}, around ${settlementsAround[G.globalTarget]} settlement${settlementsAround[G.globalTarget] === 1 ? "" : "s"}.`;
+      if ((name === "Reform" || name === "Guild") && cur && G.globalTarget >= 0 && G.globalTarget < cur.hand.length) target = ` Target: ${cur.hand[G.globalTarget].name}.`;
+      details = `${name} (global, one use): ${GLOBAL_CARDS[name].text}${target}${globalReason ? ` ${globalReason}` : ""}`;
     } else if (G.selectedVertex >= 0) {
       if (!routeFound) details = "No land route reaches a settlement from here.";
-      else details = `Found here for ${FOUND_COST}, plus ${newSegments} road segment${newSegments === 1 ? "" : "s"} at ${roadCost} each to the nearest settlement: ${foundTotal}. Deck: ${deckText}.`;
+      else details = `Found here for ${G.charter ? "0 with your Charter" : FOUND_COST}, plus ${newSegments} road segment${newSegments === 1 ? "" : "s"} at ${roadCost} each to the nearest settlement: ${foundTotal}. Deck: ${deckText}.`;
     } else if (cur && G.picked >= 0 && G.picked < cur.hand.length) {
       const name = cur.hand[G.picked].name;
       const target = CARD_TERRAINS[name] ? cur.hand[G.picked].tile : -1;
@@ -644,10 +817,14 @@ new p5((p: p5) => {
         const x = shownX + i * (shownW + gap);
         // Raise the picked card and cards marked for Crop Rotation, and the card under the pointer slightly.
         const marked = G.swaps > 0 && G.swapMarks.includes(i);
-        const y = cardsY + (i === G.picked || marked ? -10 : i === overCard ? -4 : 0);
+        const globalCardTarget = G.globalPicked >= 0 && (G.globalHand[G.globalPicked] === "Reform" || G.globalHand[G.globalPicked] === "Guild") && i === G.globalTarget;
+        const y = cardsY + (i === G.picked || marked || globalCardTarget ? -10 : i === overCard ? -4 : 0);
         if (i === G.picked) {
           p.stroke(255);
           p.strokeWeight(2);
+        } else if (globalCardTarget) {
+          p.stroke(200, 160, 255);
+          p.strokeWeight(3);
         } else if (marked) {
           p.stroke(90, 170, 250);
           p.strokeWeight(3);
@@ -714,7 +891,7 @@ new p5((p: p5) => {
     else p.fill(240, 140, 120);
     p.text(`Next turn ${nextPool} (${totalNet >= 0 ? "+" : ""}${totalNet})`, bx + bw - 12, quotaY + 30);
     p.fill(240, 110, 90);
-    p.text(`Quota ${G.quota} by turn ${G.turnsPerRound}`, bx + bw - 12, quotaY + 48);
+    p.text(`Quota ${G.quota} by turn ${G.turnsPerRound + G.extraTurns}`, bx + bw - 12, quotaY + 48);
 
     // The bar's scale leaves room past the larger of the quota and the yield, so overshooting stays visible.
     const barX = bx + 16;
@@ -746,7 +923,7 @@ new p5((p: p5) => {
     // Stats row: turn, round, and the number of settlements.
     const cellW = (bw - 16) / 3;
     const cells = [
-      ["TURN", `${G.turn}/${G.turnsPerRound}`],
+      ["TURN", `${G.turn}/${G.turnsPerRound + G.extraTurns}`],
       ["ROUND", `${G.round}`],
       ["SETTLEMENTS", `${G.settlements.length}`],
     ];
@@ -768,6 +945,7 @@ new p5((p: p5) => {
     let pendingNow = "";
     if (G.phase === "found" && G.selectedVertex >= 0) pendingNow = "capital";
     else if (G.phase === "play" && G.swaps > 0) pendingNow = "swap";
+    else if (G.phase === "play" && G.globalPicked >= 0 && G.globalPicked < G.globalHand.length) pendingNow = "global";
     else if (G.phase === "play" && cur && G.picked >= 0 && G.picked < cur.hand.length) pendingNow = "card";
     else if (G.phase === "play" && G.selectedVertex >= 0) pendingNow = "found";
     let confirmLabel = `End turn  ${totalNet >= 0 ? "+" : ""}${totalNet}`;
@@ -781,6 +959,9 @@ new p5((p: p5) => {
       confirmLabel = `Swap ${G.swapMarks.length}`;
       confirmOk = G.swapMarks.length > 0;
       cancelLabel = "Keep all";
+    } else if (pendingNow === "global") {
+      confirmLabel = `Use ${G.globalHand[G.globalPicked]}`;
+      confirmOk = globalReason === "" && globalName === G.globalHand[G.globalPicked];
     } else if (pendingNow === "card" && cur) {
       const name = cur.hand[G.picked].name;
       confirmLabel = `Play ${name}${CARDS[name].cost > 0 ? `  −${CARDS[name].cost}` : ""}`;
@@ -840,6 +1021,52 @@ new p5((p: p5) => {
       p.textSize(17);
       p.textAlign(p.CENTER, p.CENTER);
       p.text(G.phase === "met" ? "Continue" : "Restart", resultX + resultW / 2, resultY + resultH / 2);
+    }
+
+    // Reward: dim the screen and offer up to 3 global cards; select one and Take it, or Skip.
+    if (G.phase === "reward") {
+      p.fill(0, 0, 0, 150);
+      p.rect(0, 0, p.width, p.height);
+      p.fill(32, 40, 54);
+      p.rect(rewardX, rewardY, rewardW, rewardH, 12);
+      p.fill(225);
+      p.textSize(17);
+      p.textAlign(p.CENTER, p.TOP);
+      p.text(`${G.offerReason}: choose a global card`, rewardX + rewardW / 2, rewardY + 16);
+      for (let i = 0; i < G.offer.length; i++) {
+        const name = G.offer[i];
+        const x = rewardX + 20 + i * (offerW + 8);
+        const y = offerY + (i === G.offerPicked ? -6 : 0);
+        if (i === G.offerPicked) {
+          p.stroke(255);
+          p.strokeWeight(2);
+        } else {
+          p.noStroke();
+        }
+        p.fill(92, 64, 150);
+        p.rect(x, y, offerW, offerH, 8);
+        p.noStroke();
+        p.fill(240, 230, 255);
+        p.textSize(14);
+        p.textAlign(p.CENTER, p.TOP);
+        p.text(name, x + 4, y + 12, offerW - 8, 20);
+        p.textSize(11);
+        p.text(GLOBAL_CARDS[name].text, x + 6, y + 40, offerW - 12, offerH - 46);
+      }
+      const full = G.globalHand.length >= GLOBAL_HAND_SIZE;
+      const takeOk = G.offerPicked >= 0 && !full;
+      p.textSize(16);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.fill(overSkip && p.mouseIsPressed ? 48 : 64, overSkip && p.mouseIsPressed ? 54 : 72, overSkip && p.mouseIsPressed ? 66 : 88);
+      p.rect(skipX, choiceY, skipW, choiceH, 10);
+      p.fill(225);
+      p.text("Skip", skipX + skipW / 2, choiceY + choiceH / 2);
+      if (!takeOk) p.fill(60, 66, 78);
+      else if (overTake && p.mouseIsPressed) p.fill(36, 92, 170);
+      else p.fill(52, 120, 210);
+      p.rect(takeX, choiceY, takeW, choiceH, 10);
+      p.fill(takeOk ? 255 : 150);
+      p.text(full ? "Global hand full" : G.offerPicked >= 0 ? `Take ${G.offer[G.offerPicked]}` : "Select a card", takeX + takeW / 2, choiceY + choiceH / 2);
     }
   };
 });
