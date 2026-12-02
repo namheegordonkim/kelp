@@ -162,10 +162,10 @@ new p5((p: p5) => {
     const totalNet = nets.reduce((a, b) => a + b, 0);
     const roadCost = Math.max(0, ROAD_COST - G.roadDiscount);
 
-    // Where settlements may go, as in Catan: corners touching land, with no settlement on or next to them.
+    // Where settlements may go: any free corner touching land, with no Catan-style distance rule.
     const occupied = new Array(G.vertices.length).fill(false);
     for (const st of G.settlements) occupied[st.vertex] = true;
-    const canFound = G.vertices.map((v, i) => v.tiles.some((t) => G.tiles[t].terrain !== "sea") && !occupied[i] && !v.neighbors.some((n) => occupied[n]));
+    const canFound = G.vertices.map((v, i) => v.tiles.some((t) => G.tiles[t].terrain !== "sea") && !occupied[i]);
 
     // Roads are automatic: founding on the selected corner builds the cheapest land route to the nearest settlement,
     // where existing roads cost almost nothing and each new segment counts 1 (Dijkstra's algorithm).
@@ -520,7 +520,7 @@ new p5((p: p5) => {
     let info = "";
     if (G.phase === "found") info = hoveredVertex >= 0 ? `Corner touching ${infoTerrains}` : "Choose a corner for your capital.";
     else if (G.selectedVertex >= 0) info = `Corner touching ${infoTerrains}`;
-    else if (cur) info = `${G.current === 0 ? "Capital, " : ""}${cur.type}: pop ${cur.population}, yield ${yields[G.current] ?? 0} per turn (${infoTerrains})`;
+    else if (cur) info = `${G.current === 0 ? "Capital, " : ""}${cur.type}: pop ${cur.population}, yield ${yields[G.current] ?? 0} per turn`;
     p.text(info, mapX + 12, mapY + 8, mapW - 24, 22);
 
     // Draw the hand area.
@@ -541,7 +541,6 @@ new p5((p: p5) => {
       actionLabel = `Found settlement  −${foundTotal}`;
       actionOk = routeFound;
       if (!G.vertices[v].tiles.some((t) => G.tiles[t].terrain !== "sea")) details = "Settlements need at least one land hex.";
-      else if (occupied[v] || G.vertices[v].neighbors.some((n) => occupied[n])) details = "Too close to a settlement: settlements need at least one empty corner between them.";
       else if (!routeFound) details = "No land route reaches a settlement from here.";
       else details = `Found here for ${FOUND_COST}, plus ${newSegments} road segment${newSegments === 1 ? "" : "s"} at ${roadCost} each to the nearest settlement: ${foundTotal}. Deck: ${deckText}.`;
     } else if (cur && G.picked >= 0 && G.picked < cur.hand.length) {
