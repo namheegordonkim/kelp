@@ -4,10 +4,10 @@ declare const BUILD_ID: string;
 
 // Card definitions. Playing a card pays its cost from the global pool immediately.
 const CARDS: Record<string, { cost: number; short: string; text: string }> = {
-  Farm: { cost: 2, short: "Develop a plain", text: "Develops a plain around this settlement by 1 level: every settlement around that plain gains +1 yield per turn." },
-  Fish: { cost: 2, short: "Develop water", text: "Develops a lake or sea hex around this settlement by 1 level: every settlement around it gains +1 yield per turn." },
-  Mine: { cost: 2, short: "Develop a mountain", text: "Develops a mountain around this settlement by 1 level: every settlement around it gains +1 yield per turn." },
-  Lumber: { cost: 2, short: "Develop a forest", text: "Develops a forest around this settlement by 1 level: every settlement around it gains +1 yield per turn." },
+  Farm: { cost: 2, short: "Develop a plain", text: "Develops the plain this card came from by 1 level: every settlement around that plain gains +1 yield per turn." },
+  Fish: { cost: 2, short: "Develop water", text: "Develops the lake or sea hex this card came from by 1 level: every settlement around it gains +1 yield per turn." },
+  Mine: { cost: 2, short: "Develop a mountain", text: "Develops the mountain this card came from by 1 level: every settlement around it gains +1 yield per turn." },
+  Lumber: { cost: 2, short: "Develop a forest", text: "Develops the forest this card came from by 1 level: every settlement around it gains +1 yield per turn." },
   Mill: { cost: 4, short: "+1 per 3 plain levels", text: "Permanent: +1 yield per turn for every 3 development levels on the plains around this settlement." },
   House: { cost: 2, short: "+1 population", text: "+1 population now: one more card each turn, and one more yield consumed each turn." },
   Granary: { cost: 3, short: "Growth +2", text: "Permanent: population grows by 2 instead of 1 at the end of a round. One per settlement." },
@@ -25,6 +25,8 @@ const TERRAIN_CARDS: Record<string, string[]> = {
 };
 // The terrain each production card develops.
 const CARD_TERRAINS: Record<string, string[]> = { Farm: ["plain"], Fish: ["lake", "sea"], Mine: ["mountain"], Lumber: ["forest"] };
+// Arrows from a settlement's corner toward the hexes around it, by screen angle in degrees.
+const ARROWS: [number, string][] = [[-90, "↑"], [90, "↓"], [-150, "↖"], [-30, "↗"], [150, "↙"], [30, "↘"]];
 const TOWN_TYPES: Record<string, string> = { plain: "Farming town", mountain: "Mining town", lake: "Fishing town", sea: "Fishing town", forest: "Logging camp" };
 const TERRAIN_COLORS: Record<string, number[]> = {
   plain: [112, 150, 80],
@@ -54,9 +56,10 @@ const G = {
     baseYield: number;
     mills: number;
     granary: boolean;
-    drawPile: string[];
-    hand: string[];
-    discard: string[];
+    // Each card remembers the hex it came from, or -1 for base cards, so production develops its own source hex.
+    drawPile: { name: string; tile: number }[];
+    hand: { name: string; tile: number }[];
+    discard: { name: string; tile: number }[];
     toDraw: number;
   }[],
   current: -1,
@@ -223,21 +226,6 @@ new p5((p: p5) => {
       Granary: st && st.granary ? "This settlement already has a Granary." : "",
     };
 
-    // The hex each production card would develop for the current settlement: the matching hex around it
-    // shared by the most settlements, then the most developed one.
-    const targets: Record<string, number> = {};
-    if (st) {
-      for (const [card, terrains] of Object.entries(CARD_TERRAINS)) {
-        let best = -1;
-        for (const t of G.vertices[st.vertex].tiles) {
-          if (!terrains.includes(G.tiles[t].terrain)) continue;
-          if (best < 0 || settlementsAround[t] > settlementsAround[best] || (settlementsAround[t] === settlementsAround[best] && G.tiles[t].level > G.tiles[best].level)) best = t;
-        }
-        targets[card] = best;
-        if (best < 0) reasons[card] = "No matching hex around this settlement.";
-      }
-    }
-
     // Layout: a side panel in landscape, as in Balatro, and a top panel in portrait.
     // The hand sits along the bottom of the remaining area, and the map gets the rest.
     const landscape = p.width > p.height;
@@ -390,16 +378,16 @@ new p5((p: p5) => {
       } else if (G.picked !== overCard) {
         // The first tap picks a card and shows its details; a second tap plays it.
         G.picked = overCard;
-      } else if (!reasons[st.hand[overCard]]) {
-        const name = st.hand[overCard];
-        G.pool -= CARDS[name].cost;
-        if (CARD_TERRAINS[name]) G.tiles[targets[name]].level += 1;
-        if (name === "Mill") st.mills += 1;
-        if (name === "House") st.population += 1;
-        if (name === "Granary") st.granary = true;
+      } else if (!reasons[st.hand[overCard].name]) {
+        const card = st.hand[overCard];
+        G.pool -= CARDS[card.name].cost;
+        if (CARD_TERRAINS[card.name]) G.tiles[card.tile].level += 1;
+        if (card.name === "Mill") st.mills += 1;
+        if (card.name === "House") st.population += 1;
+        if (card.name === "Granary") st.granary = true;
         st.hand.splice(overCard, 1);
-        st.discard.push(name);
-        if (name === "Crop Rotation") G.swaps = Math.min(2, st.hand.length);
+        st.discard.push(card);
+        if (card.name === "Crop Rotation") G.swaps = Math.min(2, st.hand.length);
         G.picked = -1;
       }
     } else if (justPressed && G.phase === "play" && hoveredVertex >= 0) {
@@ -419,9 +407,9 @@ new p5((p: p5) => {
     for (const s of G.settlements) {
       if (s.type === "") {
         const counts: Record<string, number> = {};
-        s.discard = [...BASE_CARDS];
+        s.discard = BASE_CARDS.map((name) => ({ name, tile: -1 }));
         for (const t of G.vertices[s.vertex].tiles) {
-          s.discard.push(...TERRAIN_CARDS[G.tiles[t].terrain]);
+          s.discard.push(...TERRAIN_CARDS[G.tiles[t].terrain].map((name) => ({ name, tile: t })));
           const town = TOWN_TYPES[G.tiles[t].terrain];
           counts[town] = (counts[town] ?? 0) + 1;
         }
@@ -461,7 +449,8 @@ new p5((p: p5) => {
     }
 
     // Development levels at hex centres, and an outline on the hex the picked production card would develop.
-    const pickedTarget = st && G.picked >= 0 && G.picked < st.hand.length ? targets[st.hand[G.picked]] ?? -1 : -1;
+    const pickedCard = st && G.picked >= 0 && G.picked < st.hand.length ? st.hand[G.picked] : null;
+    const pickedTarget = pickedCard && CARD_TERRAINS[pickedCard.name] ? pickedCard.tile : -1;
     for (let i = 0; i < G.tiles.length; i++) {
       const t = G.tiles[i];
       const x = cx + G.size * Math.sqrt(3) * (t.q + t.r / 2);
@@ -589,9 +578,9 @@ new p5((p: p5) => {
       else if (!routeFound) details = "No land route reaches a settlement from here.";
       else details = `Found here for ${FOUND_COST}, plus ${newSegments} road segment${newSegments === 1 ? "" : "s"} at ${roadCost} each to the nearest settlement: ${foundTotal}. Deck: ${deckText}.`;
     } else if (cur && G.picked >= 0 && G.picked < cur.hand.length) {
-      const name = cur.hand[G.picked];
-      const target = targets[name] ?? -1;
-      const where = target >= 0 ? ` Target: the outlined ${G.tiles[target].terrain}, level ${G.tiles[target].level}, around ${settlementsAround[target]} settlement${settlementsAround[target] === 1 ? "" : "s"}.` : "";
+      const name = cur.hand[G.picked].name;
+      const target = CARD_TERRAINS[name] ? cur.hand[G.picked].tile : -1;
+      const where = target >= 0 ? ` Source: the outlined ${G.tiles[target].terrain}, level ${G.tiles[target].level}, around ${settlementsAround[target]} settlement${settlementsAround[target] === 1 ? "" : "s"}.` : "";
       details = `${name}, cost ${CARDS[name].cost}: ${CARDS[name].text}${where} ${reasons[name] ? reasons[name] : "Tap again to play."}`;
     } else if (cur && cur.hand.length === 0) {
       details = "No cards left in this settlement's hand this turn.";
@@ -617,8 +606,25 @@ new p5((p: p5) => {
       const shownW = Math.min(80, (mapW - 24 - (shownSize - 1) * gap) / Math.max(1, shownSize));
       const shownX = mapX + (mapW - (shownSize * shownW + (shownSize - 1) * gap)) / 2;
       for (let i = 0; i < shownSize; i++) {
-        const name = cur.hand[i];
+        const name = cur.hand[i].name;
         const blocked = !!reasons[name];
+        // Production cards show an arrow toward their source hex, its terrain, and its level.
+        let short = CARDS[name].short;
+        if (CARD_TERRAINS[name]) {
+          const t = G.tiles[cur.hand[i].tile];
+          const v = G.vertices[cur.vertex];
+          const angle = (Math.atan2(1.5 * t.r - v.y, Math.sqrt(3) * (t.q + t.r / 2) - v.x) * 180) / Math.PI;
+          let arrow = "";
+          let bestDiff = 360;
+          for (const [a, glyph] of ARROWS) {
+            const diff = Math.abs(((angle - a + 540) % 360) - 180);
+            if (diff < bestDiff) {
+              bestDiff = diff;
+              arrow = glyph;
+            }
+          }
+          short = `${arrow} ${t.terrain}, level ${t.level}`;
+        }
         const x = shownX + i * (shownW + gap);
         // Raise the picked card, and the card under the pointer slightly.
         const y = cardsY + (i === G.picked ? -10 : i === overCard ? -4 : 0);
@@ -645,7 +651,7 @@ new p5((p: p5) => {
         p.text(name, x + 4, y + 30, shownW - 8, 36);
         p.fill(blocked ? 60 : 80);
         p.textSize(11);
-        p.text(CARDS[name].short, x + 5, y + 68, shownW - 10, cardH - 72);
+        p.text(short, x + 5, y + 68, shownW - 10, cardH - 72);
       }
     }
     p.noStroke();
