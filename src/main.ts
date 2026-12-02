@@ -66,6 +66,8 @@ const G = {
   selectedVertex: -1,
   picked: -1,
   swaps: 0,
+  // Hand positions marked for Crop Rotation, swapped together when the player confirms.
+  swapMarks: [] as number[],
   wasPressed: false,
   phase: "found" as "found" | "play" | "met" | "missed",
   round: 1,
@@ -227,49 +229,67 @@ new p5((p: p5) => {
     };
 
     // Layout: a side panel in landscape, as in Balatro, and a top panel in portrait.
-    // The hand sits along the bottom of the remaining area, and the map gets the rest.
+    // The action row ends the side panel in landscape and sits at the bottom of the screen in portrait, near the thumb.
+    // The hand sits above the bottom edge or the action row, and the map gets the rest.
     const landscape = p.width > p.height;
     const panelW = landscape ? Math.min(320, p.width * 0.4) : p.width;
-    const panelH = landscape ? p.height : 316;
+    const panelH = landscape ? p.height : 254;
     const mapX = landscape ? panelW : 0;
     const mapY = landscape ? 0 : panelH;
     const mapW = p.width - mapX;
-    const handH = 190;
-    const handY = p.height - handH;
-    // The top 30 pixels of the map area hold the info line, so the hexes sit below it.
-    const mapH = handY - mapY - 30;
-    const cx = mapX + mapW / 2;
-    const cy = mapY + 30 + mapH / 2;
-    G.size = Math.min((mapW * 0.92) / ((2 * G.radius + 1) * Math.sqrt(3)), (mapH * 0.92) / (3 * G.radius + 2));
-
-    // Panel blocks, stacked top to bottom: quota, yield held, stats, and the End turn button.
     const pad = 12;
     const bx = pad;
     const bw = panelW - 2 * pad;
     const quotaY = pad;
     const yieldY = quotaY + 70 + 10;
     const statsY = yieldY + 84 + 10;
-    const buttonY = statsY + 56 + 10;
-    const buttonH = 52;
+    const rowH = 52;
+    const rowX = landscape ? bx : mapX + 12;
+    const rowW = landscape ? bw : mapW - 24;
+    const rowY = landscape ? statsY + 56 + 10 : p.height - rowH - 18;
+    const handH = 178;
+    const handY = landscape ? p.height - handH : rowY - 8 - handH;
+    // The top 30 pixels of the map area hold the info line, so the hexes sit below it.
+    const mapH = handY - mapY - 30;
+    const cx = mapX + mapW / 2;
+    const cy = mapY + 30 + mapH / 2;
+    G.size = Math.min((mapW * 0.92) / ((2 * G.radius + 1) * Math.sqrt(3)), (mapH * 0.92) / (3 * G.radius + 2));
 
-    // Hand area: a details line, then either the current settlement's cards or a global action button.
-    const showAction = G.phase === "play" && G.selectedVertex >= 0;
-    const handSize = st && !showAction ? st.hand.length : 0;
+    // Hand area: a details line, then the current settlement's cards.
+    const handSize = st ? st.hand.length : 0;
     const gap = 8;
     const cardH = 110;
     const cardW = Math.min(80, (mapW - 24 - (handSize - 1) * gap) / Math.max(1, handSize));
     const cardsX = mapX + (mapW - (handSize * cardW + (handSize - 1) * gap)) / 2;
     const cardsY = handY + 62;
-    const actionW = Math.min(260, mapW - 24);
-    const actionX = mapX + (mapW - actionW) / 2;
-    const actionY = cardsY + 20;
-    const actionH = 52;
+
+    // What is waiting for confirmation: a capital corner, Crop Rotation marks, a picked card, or a settlement corner.
+    // While something waits, the action row shows Cancel and a confirm button; otherwise it shows End turn.
+    let pending = "";
+    if (G.phase === "found" && G.selectedVertex >= 0) pending = "capital";
+    else if (G.phase === "play" && G.swaps > 0) pending = "swap";
+    else if (G.phase === "play" && st && G.picked >= 0 && G.picked < st.hand.length) pending = "card";
+    else if (G.phase === "play" && G.selectedVertex >= 0) pending = "found";
+    const cancelW = pending !== "" ? rowW * 0.34 : 0;
+    const confirmX = pending !== "" ? rowX + cancelW + 8 : rowX;
+    const confirmW = rowW - (confirmX - rowX);
+
+    // The round result box and its button.
+    const boxW = Math.min(320, p.width - 40);
+    const boxH = 190;
+    const boxX = (p.width - boxW) / 2;
+    const boxY = p.height / 2 - boxH / 2;
+    const resultX = boxX + 20;
+    const resultY = boxY + boxH - 64;
+    const resultW = boxW - 40;
+    const resultH = 48;
 
     // Input: poll the pointer and act only on the frame it goes down.
     const justPressed = p.mouseIsPressed && !G.wasPressed;
     G.wasPressed = p.mouseIsPressed;
-    const overButton = p.mouseX >= bx && p.mouseX <= bx + bw && p.mouseY >= buttonY && p.mouseY <= buttonY + buttonH;
-    const overAction = showAction && p.mouseX >= actionX && p.mouseX <= actionX + actionW && p.mouseY >= actionY && p.mouseY <= actionY + actionH;
+    const overCancel = pending !== "" && p.mouseX >= rowX && p.mouseX <= rowX + cancelW && p.mouseY >= rowY && p.mouseY <= rowY + rowH;
+    const overConfirm = p.mouseX >= confirmX && p.mouseX <= confirmX + confirmW && p.mouseY >= rowY && p.mouseY <= rowY + rowH;
+    const overResult = p.mouseX >= resultX && p.mouseX <= resultX + resultW && p.mouseY >= resultY && p.mouseY <= resultY + resultH;
     const overMap = p.mouseX >= mapX && p.mouseY >= mapY && p.mouseY < handY;
     let overCard = -1;
     for (let i = 0; i < handSize; i++) {
@@ -292,9 +312,11 @@ new p5((p: p5) => {
       }
     }
 
-    // Update.
-    if (justPressed && (G.phase === "met" || G.phase === "missed")) {
-      if (G.phase === "met") {
+    // Update. Taps only select; the action row's confirm button carries out the selected action.
+    if (G.phase === "met" || G.phase === "missed") {
+      if (!(justPressed && overResult)) {
+        // While the round result shows, only its button responds.
+      } else if (G.phase === "met") {
         // The quota is paid and the surplus carries over; each settlement grows with excess yield and shrinks with a shortfall.
         G.pool -= G.quota;
         G.settlements.forEach((s, i) => {
@@ -315,34 +337,76 @@ new p5((p: p5) => {
         G.current = -1;
         G.phase = "found";
       }
+      if (justPressed && overResult) {
+        G.selectedVertex = -1;
+        G.picked = -1;
+        G.swaps = 0;
+        G.swapMarks = [];
+      }
+    } else if (justPressed && overCancel) {
+      // Cancel drops the selection; for Crop Rotation it keeps every card.
       G.selectedVertex = -1;
       G.picked = -1;
       G.swaps = 0;
-    } else if (justPressed && G.phase === "found" && hoveredVertex >= 0 && canFound[hoveredVertex]) {
-      G.settlements.push({
-        vertex: hoveredVertex,
-        type: "",
-        population: 5,
-        baseYield: 10,
-        mills: 0,
-        granary: false,
-        drawPile: [],
-        hand: [],
-        discard: [],
-        toDraw: 5,
-      });
-      G.current = G.settlements.length - 1;
-      G.phase = "play";
-    } else if (justPressed && G.phase === "play" && overButton) {
-      if (G.swaps > 0) {
+      G.swapMarks = [];
+    } else if (justPressed && overConfirm) {
+      if (pending === "capital" && canFound[G.selectedVertex]) {
+        G.settlements.push({
+          vertex: G.selectedVertex,
+          type: "",
+          population: 5,
+          baseYield: 10,
+          mills: 0,
+          granary: false,
+          drawPile: [],
+          hand: [],
+          discard: [],
+          toDraw: 5,
+        });
+        G.current = G.settlements.length - 1;
+        G.selectedVertex = -1;
+        G.phase = "play";
+      } else if (pending === "swap" && st && G.swapMarks.length > 0) {
+        // Crop Rotation: discard the marked cards and draw as many replacements.
+        for (const i of [...G.swapMarks].sort((a, b) => b - a)) st.discard.push(...st.hand.splice(i, 1));
+        st.toDraw += G.swapMarks.length;
         G.swaps = 0;
-      } else {
+        G.swapMarks = [];
+      } else if (pending === "card" && st && !reasons[st.hand[G.picked].name]) {
+        const card = st.hand[G.picked];
+        G.pool -= CARDS[card.name].cost;
+        if (CARD_TERRAINS[card.name]) G.tiles[card.tile].level += 1;
+        if (card.name === "Mill") st.mills += 1;
+        if (card.name === "House") st.population += 1;
+        if (card.name === "Granary") st.granary = true;
+        st.hand.splice(G.picked, 1);
+        st.discard.push(card);
+        if (card.name === "Crop Rotation") G.swaps = Math.min(2, st.hand.length);
+        G.picked = -1;
+      } else if (pending === "found" && routeFound) {
+        // Global action: found a settlement and build its road route; its deck comes from the hexes around its corner.
+        G.pool -= foundTotal;
+        for (const i of route) G.edges[i].road = true;
+        G.settlements.push({
+          vertex: G.selectedVertex,
+          type: "",
+          population: 2,
+          baseYield: 4,
+          mills: 0,
+          granary: false,
+          drawPile: [],
+          hand: [],
+          discard: [],
+          toDraw: 2,
+        });
+        G.current = G.settlements.length - 1;
+        G.selectedVertex = -1;
+      } else if (pending === "" && G.phase === "play") {
         G.pool += totalNet;
         for (const s of G.settlements) {
           s.discard.push(...s.hand);
           s.hand = [];
         }
-        G.picked = -1;
         if (G.turn < G.turnsPerRound) {
           G.turn += 1;
           for (const s of G.settlements) s.toDraw = s.population;
@@ -350,55 +414,21 @@ new p5((p: p5) => {
           G.phase = G.pool >= G.quota ? "met" : "missed";
         }
       }
-    } else if (justPressed && overAction && routeFound) {
-      // Global action: found a settlement and build its road route; its deck comes from the hexes around its corner.
-      G.pool -= foundTotal;
-      for (const i of route) G.edges[i].road = true;
-      G.settlements.push({
-        vertex: G.selectedVertex,
-        type: "",
-        population: 2,
-        baseYield: 4,
-        mills: 0,
-        granary: false,
-        drawPile: [],
-        hand: [],
-        discard: [],
-        toDraw: 2,
-      });
-      G.current = G.settlements.length - 1;
-      G.selectedVertex = -1;
     } else if (justPressed && G.phase === "play" && st && overCard >= 0) {
       if (G.swaps > 0) {
-        // Crop Rotation: discard the tapped card and draw a replacement.
-        st.discard.push(...st.hand.splice(overCard, 1));
-        st.toDraw += 1;
-        G.swaps -= 1;
-        G.picked = -1;
-      } else if (G.picked !== overCard) {
-        // The first tap picks a card and shows its details; a second tap plays it.
-        G.picked = overCard;
-      } else if (!reasons[st.hand[overCard].name]) {
-        const card = st.hand[overCard];
-        G.pool -= CARDS[card.name].cost;
-        if (CARD_TERRAINS[card.name]) G.tiles[card.tile].level += 1;
-        if (card.name === "Mill") st.mills += 1;
-        if (card.name === "House") st.population += 1;
-        if (card.name === "Granary") st.granary = true;
-        st.hand.splice(overCard, 1);
-        st.discard.push(card);
-        if (card.name === "Crop Rotation") G.swaps = Math.min(2, st.hand.length);
-        G.picked = -1;
+        // Crop Rotation: tapping marks or unmarks a card, up to the number allowed.
+        if (G.swapMarks.includes(overCard)) G.swapMarks = G.swapMarks.filter((i) => i !== overCard);
+        else if (G.swapMarks.length < G.swaps) G.swapMarks.push(overCard);
+      } else {
+        // Tapping a card selects it, and tapping it again deselects it; the Play button plays it.
+        G.picked = G.picked === overCard ? -1 : overCard;
+        G.selectedVertex = -1;
       }
-    } else if (justPressed && G.phase === "play" && hoveredVertex >= 0) {
-      // A tap on a settlement shows its hand; a tap on an empty corner previews founding there.
+    } else if (justPressed && overMap && G.swaps === 0 && (G.phase === "found" || G.phase === "play")) {
+      // A tap on a settlement shows its hand; a tap on an empty corner selects it for founding; elsewhere clears.
       const owner = G.settlements.findIndex((s) => s.vertex === hoveredVertex);
       if (owner >= 0) G.current = owner;
-      G.selectedVertex = owner >= 0 ? -1 : hoveredVertex;
-      G.picked = -1;
-      G.swaps = 0;
-    } else if (justPressed && G.phase === "play" && overMap) {
-      G.selectedVertex = -1;
+      G.selectedVertex = owner < 0 && hoveredVertex >= 0 && canFound[hoveredVertex] ? hoveredVertex : -1;
       G.picked = -1;
     }
 
@@ -537,7 +567,7 @@ new p5((p: p5) => {
 
     // The corner being previewed: hovered while choosing the capital, selected afterwards.
     // Its surrounding terrain and the deck a settlement there would get.
-    const previewVertex = G.phase === "found" ? hoveredVertex : G.selectedVertex;
+    const previewVertex = G.selectedVertex >= 0 ? G.selectedVertex : G.phase === "found" ? hoveredVertex : -1;
     const infoVertex = previewVertex >= 0 ? previewVertex : cur ? cur.vertex : -1;
     const infoTerrains = infoVertex >= 0 ? G.vertices[infoVertex].tiles.map((t) => G.tiles[t].terrain).join(", ") : "";
     const deck: Record<string, number> = {};
@@ -552,55 +582,40 @@ new p5((p: p5) => {
     p.textSize(14);
     p.textAlign(p.LEFT, p.TOP);
     let info = "";
-    if (G.phase === "found") info = hoveredVertex >= 0 ? `Corner touching ${infoTerrains}` : "Choose a corner for your capital.";
+    if (G.phase === "found") info = previewVertex >= 0 ? `Corner touching ${infoTerrains}` : "Choose a corner for your capital.";
     else if (G.selectedVertex >= 0) info = `Corner touching ${infoTerrains}`;
     else if (cur) info = `${G.current === 0 ? "Capital, " : ""}${cur.type}: pop ${cur.population}, yield ${yields[G.current] ?? 0} per turn`;
     p.text(info, mapX + 12, mapY + 8, mapW - 24, 22);
 
     // Draw the hand area.
     p.fill(19, 26, 36);
-    p.rect(mapX, handY, mapW, handH);
+    p.rect(mapX, handY, mapW, p.height - handY);
 
-    // Details line: what the picked card does, what a global action here would do, or what to do next.
-    let details = "Tap a card to see it, again to play it. Tap a settlement for its hand, or a corner to found a new one.";
-    let actionLabel = "";
-    let actionOk = false;
+    // Details line: what the selection would do, or what to do next.
+    let details = "Tap a card to select it, then press Play. Tap a settlement for its hand, or a corner to found a new one.";
     if (G.phase === "found") {
-      details = "Tap a land corner where hexes meet to found your capital. Its deck comes from the hexes around it.";
-      if (hoveredVertex >= 0) details = `Deck here: ${deckText}.`;
+      details = "Tap a land corner to preview it as your capital. Its deck comes from the hexes around it.";
+      if (G.selectedVertex >= 0) details = `Found your capital here, free. Deck: ${deckText}.`;
+      else if (previewVertex >= 0) details = `Deck here: ${deckText}.`;
     } else if (G.swaps > 0) {
-      details = `Crop Rotation: tap up to ${G.swaps} more card${G.swaps > 1 ? "s" : ""} to swap, or press Keep the rest.`;
+      details = `Crop Rotation: tap up to ${G.swaps} card${G.swaps > 1 ? "s" : ""} to mark them, then press Swap, or Keep all.`;
     } else if (G.selectedVertex >= 0) {
-      const v = G.selectedVertex;
-      actionLabel = `Found settlement  −${foundTotal}`;
-      actionOk = routeFound;
-      if (!G.vertices[v].tiles.some((t) => G.tiles[t].terrain !== "sea")) details = "Settlements need at least one land hex.";
-      else if (!routeFound) details = "No land route reaches a settlement from here.";
+      if (!routeFound) details = "No land route reaches a settlement from here.";
       else details = `Found here for ${FOUND_COST}, plus ${newSegments} road segment${newSegments === 1 ? "" : "s"} at ${roadCost} each to the nearest settlement: ${foundTotal}. Deck: ${deckText}.`;
     } else if (cur && G.picked >= 0 && G.picked < cur.hand.length) {
       const name = cur.hand[G.picked].name;
       const target = CARD_TERRAINS[name] ? cur.hand[G.picked].tile : -1;
       const where = target >= 0 ? ` Source: the outlined ${G.tiles[target].terrain}, level ${G.tiles[target].level}, around ${settlementsAround[target]} settlement${settlementsAround[target] === 1 ? "" : "s"}.` : "";
-      details = `${name}, cost ${CARDS[name].cost}: ${CARDS[name].text}${where} ${reasons[name] ? reasons[name] : "Tap again to play."}`;
+      details = `${name}, cost ${CARDS[name].cost}: ${CARDS[name].text}${where}${reasons[name] ? ` ${reasons[name]}` : ""}`;
     } else if (cur && cur.hand.length === 0) {
       details = "No cards left in this settlement's hand this turn.";
     }
     p.fill(205);
     p.textSize(12);
     p.textAlign(p.LEFT, p.TOP);
-    // Founding previews have no cards below them, so their text may use more lines.
-    p.text(details, mapX + 12, handY + 6, mapW - 24, actionLabel !== "" ? 70 : 48);
+    p.text(details, mapX + 12, handY + 6, mapW - 24, 48);
 
-    if (actionLabel !== "") {
-      if (!actionOk) p.fill(60, 66, 78);
-      else if (overAction && p.mouseIsPressed) p.fill(160, 120, 40);
-      else p.fill(205, 160, 70);
-      p.rect(actionX, actionY, actionW, actionH, 10);
-      p.fill(actionOk ? 30 : 150);
-      p.textSize(18);
-      p.textAlign(p.CENTER, p.CENTER);
-      p.text(actionLabel, actionX + actionW / 2, actionY + actionH / 2);
-    } else if (cur) {
+    if (cur) {
       // Lay the cards out again, because this frame's update may have changed the hand.
       const shownSize = cur.hand.length;
       const shownW = Math.min(80, (mapW - 24 - (shownSize - 1) * gap) / Math.max(1, shownSize));
@@ -626,14 +641,18 @@ new p5((p: p5) => {
           short = `${arrow} ${t.terrain}, level ${t.level}`;
         }
         const x = shownX + i * (shownW + gap);
-        // Raise the picked card, and the card under the pointer slightly.
-        const y = cardsY + (i === G.picked ? -10 : i === overCard ? -4 : 0);
+        // Raise the picked card and cards marked for Crop Rotation, and the card under the pointer slightly.
+        const marked = G.swaps > 0 && G.swapMarks.includes(i);
+        const y = cardsY + (i === G.picked || marked ? -10 : i === overCard ? -4 : 0);
         if (i === G.picked) {
           p.stroke(255);
           p.strokeWeight(2);
-        } else if (G.swaps > 0) {
+        } else if (marked) {
           p.stroke(90, 170, 250);
-          p.strokeWeight(2);
+          p.strokeWeight(3);
+        } else if (G.swaps > 0) {
+          p.stroke(90, 170, 250, 110);
+          p.strokeWeight(1);
         } else {
           p.noStroke();
         }
@@ -659,7 +678,7 @@ new p5((p: p5) => {
     p.textSize(11);
     p.textAlign(p.LEFT, p.BOTTOM);
     p.text(`build ${BUILD_ID}`, mapX + 10, p.height - 4);
-    if (cur && actionLabel === "") {
+    if (cur) {
       p.textAlign(p.RIGHT, p.BOTTOM);
       p.fill(160);
       p.text(`Deck ${cur.drawPile.length}  Discard ${cur.discard.length}`, p.width - 10, p.height - 4);
@@ -733,26 +752,56 @@ new p5((p: p5) => {
       p.text(cells[i][1], x + cellW / 2, statsY + 24);
     }
 
-    // End turn button: a large touch target that previews its effect and darkens while pressed.
-    const enabled = G.phase === "play";
-    if (!enabled) p.fill(60, 66, 78);
-    else if (overButton && p.mouseIsPressed) p.fill(36, 92, 170);
-    else p.fill(52, 120, 210);
-    p.rect(bx, buttonY, bw, buttonH, 10);
-    p.fill(enabled ? 255 : 150);
-    p.textSize(20);
+    // Action row, laid out again for this frame's state: Cancel and a confirm button that names the action and its cost
+    // while something waits for confirmation, End turn otherwise. Large touch targets that darken while pressed.
+    let pendingNow = "";
+    if (G.phase === "found" && G.selectedVertex >= 0) pendingNow = "capital";
+    else if (G.phase === "play" && G.swaps > 0) pendingNow = "swap";
+    else if (G.phase === "play" && cur && G.picked >= 0 && G.picked < cur.hand.length) pendingNow = "card";
+    else if (G.phase === "play" && G.selectedVertex >= 0) pendingNow = "found";
+    let confirmLabel = `End turn  ${totalNet >= 0 ? "+" : ""}${totalNet}`;
+    let confirmOk = G.phase === "play";
+    let cancelLabel = "Cancel";
+    if (G.phase === "found") confirmLabel = "Choose a corner first";
+    if (pendingNow === "capital") {
+      confirmLabel = "Found capital here";
+      confirmOk = true;
+    } else if (pendingNow === "swap") {
+      confirmLabel = `Swap ${G.swapMarks.length}`;
+      confirmOk = G.swapMarks.length > 0;
+      cancelLabel = "Keep all";
+    } else if (pendingNow === "card" && cur) {
+      const name = cur.hand[G.picked].name;
+      confirmLabel = `Play ${name}${CARDS[name].cost > 0 ? `  −${CARDS[name].cost}` : ""}`;
+      confirmOk = !reasons[name];
+    } else if (pendingNow === "found") {
+      confirmLabel = `Found settlement  −${foundTotal}`;
+      confirmOk = routeFound;
+    }
+    const shownCancelW = pendingNow !== "" ? rowW * 0.34 : 0;
+    const shownConfirmX = pendingNow !== "" ? rowX + shownCancelW + 8 : rowX;
+    const shownConfirmW = rowW - (shownConfirmX - rowX);
+    p.textSize(17);
     p.textAlign(p.CENTER, p.CENTER);
-    let label = `End turn  ${totalNet >= 0 ? "+" : ""}${totalNet}`;
-    if (G.phase === "found") label = "Choose a corner first";
-    else if (G.swaps > 0) label = "Keep the rest";
-    p.text(label, bx + bw / 2, buttonY + buttonH / 2);
+    if (pendingNow !== "") {
+      p.fill(overCancel && p.mouseIsPressed ? 48 : 64, overCancel && p.mouseIsPressed ? 54 : 72, overCancel && p.mouseIsPressed ? 66 : 88);
+      p.rect(rowX, rowY, shownCancelW, rowH, 10);
+      p.fill(225);
+      p.text(cancelLabel, rowX + shownCancelW / 2, rowY + rowH / 2);
+    }
+    if (!confirmOk) p.fill(60, 66, 78);
+    else if (overConfirm && p.mouseIsPressed) p.fill(36, 92, 170);
+    else p.fill(52, 120, 210);
+    p.rect(shownConfirmX, rowY, shownConfirmW, rowH, 10);
+    p.fill(confirmOk ? 255 : 150);
+    p.text(confirmLabel, shownConfirmX + shownConfirmW / 2, rowY + rowH / 2);
 
-    // Round result: dim the screen and state the outcome in words as well as colour.
+    // Round result: dim the screen and state the outcome in words as well as colour, with a button to go on.
     if (G.phase === "met" || G.phase === "missed") {
-      const w = Math.min(320, p.width - 40);
-      const h = 166;
-      const x = (p.width - w) / 2;
-      const y = p.height / 2 - h / 2;
+      const w = boxW;
+      const h = boxH;
+      const x = boxX;
+      const y = boxY;
       p.fill(0, 0, 0, 150);
       p.rect(0, 0, p.width, p.height);
       p.fill(32, 40, 54);
@@ -773,9 +822,13 @@ new p5((p: p5) => {
       } else {
         p.text("The game is over.", x + w / 2, y + 78);
       }
-      p.fill(150);
-      p.textSize(13);
-      p.text(G.phase === "met" ? "Tap to continue" : "Tap to restart", x + w / 2, y + 136);
+      if (overResult && p.mouseIsPressed) p.fill(36, 92, 170);
+      else p.fill(52, 120, 210);
+      p.rect(resultX, resultY, resultW, resultH, 10);
+      p.fill(255);
+      p.textSize(17);
+      p.textAlign(p.CENTER, p.CENTER);
+      p.text(G.phase === "met" ? "Continue" : "Restart", resultX + resultW / 2, resultY + resultH / 2);
     }
   };
 });
