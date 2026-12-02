@@ -7,7 +7,7 @@ const CARDS: Record<string, { cost: number; short: string; text: string }> = {
   Farm: { cost: 1, short: "+1 yield per turn", text: "Permanent: +1 yield per turn for this settlement." },
   Mine: { cost: 4, short: "+3 yield per turn", text: "Permanent: +3 yield per turn for this settlement." },
   Fish: { cost: 0, short: "+2 yield now", text: "+2 yield to the pool now." },
-  Lumber: { cost: 0, short: "Roads −1 this round", text: "Roads cost 1 less for the rest of this round." },
+  Lumber: { cost: 0, short: "Roads −1 this round", text: "Each road segment costs 1 less for the rest of this round." },
   Mill: { cost: 4, short: "+1 per 3 Farms", text: "Permanent: +1 yield per turn for every 3 Farms in this settlement." },
   House: { cost: 2, short: "+1 population", text: "+1 population now: one more card each turn, and one more yield consumed each turn." },
   Granary: { cost: 3, short: "Growth +2", text: "Permanent: population grows by 2 instead of 1 at the end of a round. One per settlement." },
@@ -60,7 +60,6 @@ const G = {
   }[],
   current: -1,
   selectedVertex: -1,
-  selectedEdge: -1,
   picked: -1,
   swaps: 0,
   roadDiscount: 0,
@@ -163,14 +162,52 @@ new p5((p: p5) => {
     const totalNet = nets.reduce((a, b) => a + b, 0);
     const roadCost = Math.max(0, ROAD_COST - G.roadDiscount);
 
-    // Where things may be built, as in Catan: settlements on corners touching land, with no settlement on or next to them,
-    // and after the capital only where roads reach; roads on free edges along land that touch the network.
+    // Where settlements may go, as in Catan: corners touching land, with no settlement on or next to them.
     const occupied = new Array(G.vertices.length).fill(false);
     for (const st of G.settlements) occupied[st.vertex] = true;
-    const canFound = G.vertices.map(
-      (v, i) => v.tiles.some((t) => G.tiles[t].terrain !== "sea") && !occupied[i] && !v.neighbors.some((n) => occupied[n]) && (G.settlements.length === 0 || network[i] >= 0),
-    );
-    const canRoad = G.edges.map((e) => !e.road && e.tiles.some((t) => G.tiles[t].terrain !== "sea") && (network[e.a] >= 0 || network[e.b] >= 0));
+    const canFound = G.vertices.map((v, i) => v.tiles.some((t) => G.tiles[t].terrain !== "sea") && !occupied[i] && !v.neighbors.some((n) => occupied[n]));
+
+    // Roads are automatic: founding on the selected corner builds the cheapest land route to the nearest settlement,
+    // where existing roads cost almost nothing and each new segment counts 1 (Dijkstra's algorithm).
+    const route: number[] = [];
+    let routeFound = false;
+    if (G.phase === "play" && G.selectedVertex >= 0 && canFound[G.selectedVertex]) {
+      const dist = new Array(G.vertices.length).fill(Infinity);
+      const via = new Array(G.vertices.length).fill(-1);
+      const done = new Array(G.vertices.length).fill(false);
+      dist[G.selectedVertex] = 0;
+      let target = -1;
+      for (;;) {
+        let v = -1;
+        for (let i = 0; i < G.vertices.length; i++) if (!done[i] && dist[i] < Infinity && (v < 0 || dist[i] < dist[v])) v = i;
+        if (v < 0) break;
+        if (occupied[v]) {
+          target = v;
+          break;
+        }
+        done[v] = true;
+        for (let i = 0; i < G.edges.length; i++) {
+          const e = G.edges[i];
+          if (!e.tiles.some((t) => G.tiles[t].terrain !== "sea")) continue;
+          const n = e.a === v ? e.b : e.b === v ? e.a : -1;
+          if (n < 0 || done[n]) continue;
+          const d = dist[v] + (e.road ? 0.001 : 1);
+          if (d < dist[n]) {
+            dist[n] = d;
+            via[n] = i;
+          }
+        }
+      }
+      if (target >= 0) {
+        routeFound = true;
+        for (let v = target; v !== G.selectedVertex; ) {
+          route.push(via[v]);
+          v = G.edges[via[v]].a === v ? G.edges[via[v]].b : G.edges[via[v]].a;
+        }
+      }
+    }
+    const newSegments = route.filter((i) => !G.edges[i].road).length;
+    const foundTotal = FOUND_COST + newSegments * roadCost;
 
     const st = G.current >= 0 ? G.settlements[G.current] : null;
     const reasons: Record<string, string> = {
@@ -204,7 +241,7 @@ new p5((p: p5) => {
     const buttonH = 52;
 
     // Hand area: a details line, then either the current settlement's cards or a global action button.
-    const showAction = G.phase === "play" && (G.selectedVertex >= 0 || G.selectedEdge >= 0);
+    const showAction = G.phase === "play" && G.selectedVertex >= 0;
     const handSize = st && !showAction ? st.hand.length : 0;
     const gap = 8;
     const cardH = 110;
@@ -228,27 +265,17 @@ new p5((p: p5) => {
       if (p.mouseX >= x && p.mouseX <= x + cardW && p.mouseY >= cardsY - 12 && p.mouseY <= cardsY + cardH) overCard = i;
     }
 
-    // The corner or edge nearest the pointer, in hex-size units from the map centre, whichever is closer.
+    // The corner nearest the pointer, in hex-size units from the map centre.
     const ux = (p.mouseX - cx) / G.size;
     const uy = (p.mouseY - cy) / G.size;
     let hoveredVertex = -1;
-    let hoveredEdge = -1;
     if (overMap) {
-      let best = 0.4;
+      let best = 0.45;
       for (let i = 0; i < G.vertices.length; i++) {
         const dist = Math.hypot(G.vertices[i].x - ux, G.vertices[i].y - uy);
         if (dist < best) {
           best = dist;
           hoveredVertex = i;
-        }
-      }
-      for (let i = 0; i < G.edges.length; i++) {
-        const e = G.edges[i];
-        const dist = Math.hypot((G.vertices[e.a].x + G.vertices[e.b].x) / 2 - ux, (G.vertices[e.a].y + G.vertices[e.b].y) / 2 - uy);
-        if (dist < best) {
-          best = dist;
-          hoveredEdge = i;
-          hoveredVertex = -1;
         }
       }
     }
@@ -277,7 +304,6 @@ new p5((p: p5) => {
       }
       G.roadDiscount = 0;
       G.selectedVertex = -1;
-      G.selectedEdge = -1;
       G.picked = -1;
       G.swaps = 0;
     } else if (justPressed && G.phase === "found" && hoveredVertex >= 0 && canFound[hoveredVertex]) {
@@ -314,9 +340,10 @@ new p5((p: p5) => {
           G.phase = G.pool >= G.quota ? "met" : "missed";
         }
       }
-    } else if (justPressed && overAction && G.selectedVertex >= 0 && canFound[G.selectedVertex]) {
-      // Global action: found a settlement; its deck comes from the hexes around its corner.
-      G.pool -= FOUND_COST;
+    } else if (justPressed && overAction && routeFound) {
+      // Global action: found a settlement and build its road route; its deck comes from the hexes around its corner.
+      G.pool -= foundTotal;
+      for (const i of route) G.edges[i].road = true;
       G.settlements.push({
         vertex: G.selectedVertex,
         type: "",
@@ -333,11 +360,6 @@ new p5((p: p5) => {
       });
       G.current = G.settlements.length - 1;
       G.selectedVertex = -1;
-    } else if (justPressed && overAction && G.selectedEdge >= 0 && canRoad[G.selectedEdge]) {
-      // Global action: build a road on the selected edge.
-      G.pool -= roadCost;
-      G.edges[G.selectedEdge].road = true;
-      G.selectedEdge = -1;
     } else if (justPressed && G.phase === "play" && st && overCard >= 0) {
       if (G.swaps > 0) {
         // Crop Rotation: discard the tapped card and draw a replacement.
@@ -368,18 +390,10 @@ new p5((p: p5) => {
       const owner = G.settlements.findIndex((s) => s.vertex === hoveredVertex);
       if (owner >= 0) G.current = owner;
       G.selectedVertex = owner >= 0 ? -1 : hoveredVertex;
-      G.selectedEdge = -1;
-      G.picked = -1;
-      G.swaps = 0;
-    } else if (justPressed && G.phase === "play" && hoveredEdge >= 0) {
-      // A tap on an edge previews building a road there.
-      G.selectedEdge = hoveredEdge;
-      G.selectedVertex = -1;
       G.picked = -1;
       G.swaps = 0;
     } else if (justPressed && G.phase === "play" && overMap) {
       G.selectedVertex = -1;
-      G.selectedEdge = -1;
       G.picked = -1;
     }
 
@@ -411,7 +425,7 @@ new p5((p: p5) => {
       s.toDraw = 0;
     }
 
-    // Draw the map: terrain hexes, then roads and buildable edges, then corners and settlements.
+    // Draw the map: terrain hexes, then roads and the planned route, then corners and settlements.
     p.background(24, 32, 42);
     p.stroke(30);
     p.strokeWeight(1);
@@ -442,27 +456,23 @@ new p5((p: p5) => {
         p.stroke(222, 190, 130);
         p.strokeWeight(4);
         p.line(ax, ay, ex, ey);
-      } else if (i === G.selectedEdge) {
-        p.stroke(255);
-        p.strokeWeight(5);
-        p.line(ax, ay, ex, ey);
-      } else if (G.phase === "play" && canRoad[i]) {
-        // Faintly mark the edges where a road could be built.
-        p.stroke(255, 255, 255, i === hoveredEdge ? 200 : 70);
-        p.strokeWeight(3);
+      } else if (route.includes(i)) {
+        // The road segments that founding on the selected corner would build.
+        p.stroke(255, 255, 255, 220);
+        p.strokeWeight(4);
         p.line(ax, ay, ex, ey);
       }
     }
 
-    // Corners where a settlement could be founded: every land corner while choosing the capital, then those on the roads.
+    // Corners where a settlement could be founded.
     p.noStroke();
     for (let i = 0; i < G.vertices.length; i++) {
       if (!canFound[i] || (G.phase !== "found" && G.phase !== "play")) continue;
       const x = cx + G.size * G.vertices[i].x;
       const y = cy + G.size * G.vertices[i].y;
       const focus = i === hoveredVertex || i === G.selectedVertex;
-      p.fill(255, 255, 255, focus ? 255 : G.phase === "found" ? 110 : 190);
-      p.circle(x, y, focus ? 12 : G.phase === "found" ? 5 : 8);
+      p.fill(255, 255, 255, focus ? 255 : 110);
+      p.circle(x, y, focus ? 12 : 5);
     }
 
     for (let i = 0; i < G.settlements.length; i++) {
@@ -509,7 +519,6 @@ new p5((p: p5) => {
     p.textAlign(p.LEFT, p.TOP);
     let info = "";
     if (G.phase === "found") info = hoveredVertex >= 0 ? `Corner touching ${infoTerrains}` : "Choose a corner for your capital.";
-    else if (G.selectedEdge >= 0) info = `Edge along ${G.edges[G.selectedEdge].tiles.map((t) => G.tiles[t].terrain).join(" and ")}`;
     else if (G.selectedVertex >= 0) info = `Corner touching ${infoTerrains}`;
     else if (cur) info = `${G.current === 0 ? "Capital, " : ""}${cur.type}: pop ${cur.population}, yield ${yields[G.current] ?? 0} per turn (${infoTerrains})`;
     p.text(info, mapX + 12, mapY + 8, mapW - 24, 22);
@@ -519,7 +528,7 @@ new p5((p: p5) => {
     p.rect(mapX, handY, mapW, handH);
 
     // Details line: what the picked card does, what a global action here would do, or what to do next.
-    let details = "Tap a card to see it, again to play it. Tap a settlement for its hand, a corner to found, or an edge to build a road.";
+    let details = "Tap a card to see it, again to play it. Tap a settlement for its hand, or a corner to found a new one.";
     let actionLabel = "";
     let actionOk = false;
     if (G.phase === "found") {
@@ -527,22 +536,14 @@ new p5((p: p5) => {
       if (hoveredVertex >= 0) details = `Deck here: ${deckText}.`;
     } else if (G.swaps > 0) {
       details = `Crop Rotation: tap up to ${G.swaps} more card${G.swaps > 1 ? "s" : ""} to swap, or press Keep the rest.`;
-    } else if (G.selectedEdge >= 0) {
-      const e = G.edges[G.selectedEdge];
-      actionLabel = `Build road  −${roadCost}`;
-      actionOk = canRoad[G.selectedEdge];
-      if (e.road) details = "There is already a road here.";
-      else if (!e.tiles.some((t) => G.tiles[t].terrain !== "sea")) details = "Roads cannot run through open sea.";
-      else if (!actionOk) details = "Roads must connect to your roads or settlements.";
-      else details = `Build a road here for ${roadCost} yield. Settlements connected by roads each earn +1 yield per turn per other settlement on the network.`;
     } else if (G.selectedVertex >= 0) {
       const v = G.selectedVertex;
-      actionLabel = `Found settlement  −${FOUND_COST}`;
-      actionOk = canFound[v];
+      actionLabel = `Found settlement  −${foundTotal}`;
+      actionOk = routeFound;
       if (!G.vertices[v].tiles.some((t) => G.tiles[t].terrain !== "sea")) details = "Settlements need at least one land hex.";
       else if (occupied[v] || G.vertices[v].neighbors.some((n) => occupied[n])) details = "Too close to a settlement: settlements need at least one empty corner between them.";
-      else if (network[v] < 0) details = `Not on your roads yet. Build roads to reach this corner. Deck here: ${deckText}.`;
-      else details = `Found a settlement here for ${FOUND_COST} yield. Deck: ${deckText}.`;
+      else if (!routeFound) details = "No land route reaches a settlement from here.";
+      else details = `Found here for ${FOUND_COST}, plus ${newSegments} road segment${newSegments === 1 ? "" : "s"} at ${roadCost} each to the nearest settlement: ${foundTotal}. Deck: ${deckText}.`;
     } else if (cur && G.picked >= 0 && G.picked < cur.hand.length) {
       const name = cur.hand[G.picked];
       details = `${name}, cost ${CARDS[name].cost}: ${CARDS[name].text} ${reasons[name] ? reasons[name] : "Tap again to play."}`;
@@ -552,7 +553,8 @@ new p5((p: p5) => {
     p.fill(205);
     p.textSize(12);
     p.textAlign(p.LEFT, p.TOP);
-    p.text(details, mapX + 12, handY + 6, mapW - 24, 34);
+    // Founding previews have no cards below them, so their text may use more lines.
+    p.text(details, mapX + 12, handY + 6, mapW - 24, actionLabel !== "" ? 64 : 34);
 
     if (actionLabel !== "") {
       if (!actionOk) p.fill(60, 66, 78);
