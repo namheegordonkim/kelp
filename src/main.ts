@@ -233,7 +233,7 @@ new p5((p: p5) => {
     // The hand sits above the bottom edge or the action row, and the map gets the rest.
     const landscape = p.width > p.height;
     const panelW = landscape ? Math.min(320, p.width * 0.4) : p.width;
-    const panelH = landscape ? p.height : 254;
+    const panelH = landscape ? p.height : 190;
     const mapX = landscape ? panelW : 0;
     const mapY = landscape ? 0 : panelH;
     const mapW = p.width - mapX;
@@ -241,13 +241,14 @@ new p5((p: p5) => {
     const bx = pad;
     const bw = panelW - 2 * pad;
     const quotaY = pad;
-    const yieldY = quotaY + 70 + 10;
-    const statsY = yieldY + 84 + 10;
+    const quotaH = 102;
+    const statsY = quotaY + quotaH + 10;
     const rowH = 52;
     const rowX = landscape ? bx : mapX + 12;
     const rowW = landscape ? bw : mapW - 24;
     const rowY = landscape ? statsY + 56 + 10 : p.height - rowH - 18;
-    const handH = 178;
+    // In landscape the hand area also leaves room below the cards for the build and deck labels.
+    const handH = landscape ? 194 : 178;
     const handY = landscape ? p.height - handH : rowY - 8 - handH;
     // The top 30 pixels of the map area hold the info line, so the hexes sit below it.
     const mapH = handY - mapY - 30;
@@ -688,49 +689,59 @@ new p5((p: p5) => {
     p.fill(32, 40, 54);
     p.rect(0, 0, panelW, panelH);
 
-    // Quota block: the round's target, the most important number, with a red accent as in Balatro's blind.
-    p.fill(18, 24, 34);
-    p.rect(bx, quotaY, bw, 70, 10);
-    p.fill(222, 76, 60);
-    p.rect(bx, quotaY, 6, 70, 10, 0, 0, 10);
-    p.fill(170);
-    p.textSize(13);
-    p.textAlign(p.LEFT, p.TOP);
-    p.text(`ROUND ${G.round} QUOTA`, bx + 16, quotaY + 10);
-    p.fill(240, 96, 78);
-    p.textSize(32);
-    p.text(`${G.quota}`, bx + 16, quotaY + 28);
-    p.fill(170);
-    p.textSize(13);
-    p.textAlign(p.RIGHT, p.BASELINE);
-    p.text(`hold by end of turn ${G.turnsPerRound}`, bx + bw - 12, quotaY + 56);
-
-    // Yield block: the yield held against the quota, with net income per turn across all settlements and a progress bar.
+    // Quota block: one bar layers the yield held now (solid blue), the yield after the next End turn (light green,
+    // or red where the next turn loses yield), and the quota (a red marker). The labels above use the same colours.
     const met = G.pool >= G.quota;
+    const nextPool = G.pool + totalNet;
     p.fill(18, 24, 34);
-    p.rect(bx, yieldY, bw, 84, 10);
+    p.rect(bx, quotaY, bw, quotaH, 10);
     p.fill(170);
     p.textSize(13);
     p.textAlign(p.LEFT, p.TOP);
-    p.text("YIELD HELD", bx + 16, yieldY + 10);
+    p.text(`ROUND ${G.round}: YIELD HELD`, bx + 16, quotaY + 10);
     p.textAlign(p.RIGHT, p.TOP);
     if (met) p.fill(110, 210, 130);
     else p.fill(240, 140, 120);
-    p.text(met ? "Quota met" : `${G.quota - G.pool} short`, bx + bw - 12, yieldY + 10);
-    p.fill(90, 170, 250);
-    p.textSize(32);
-    p.textAlign(p.LEFT, p.TOP);
-    p.text(`${G.pool}`, bx + 16, yieldY + 28);
-    if (totalNet >= 0) p.fill(110, 210, 130);
-    else p.fill(240, 140, 120);
-    p.textSize(16);
-    p.textAlign(p.RIGHT, p.BASELINE);
-    p.text(`${totalNet >= 0 ? "+" : ""}${totalNet} per turn`, bx + bw - 12, yieldY + 56);
-    p.fill(45, 55, 72);
-    p.rect(bx + 16, yieldY + 66, bw - 28, 8, 4);
+    p.text(met ? "Quota met" : `${G.quota - G.pool} short`, bx + bw - 12, quotaY + 10);
     if (met) p.fill(110, 210, 130);
     else p.fill(90, 170, 250);
-    p.rect(bx + 16, yieldY + 66, (bw - 28) * Math.max(0, Math.min(1, G.pool / G.quota)), 8, 4);
+    p.textSize(32);
+    p.textAlign(p.LEFT, p.TOP);
+    p.text(`${G.pool}`, bx + 16, quotaY + 28);
+    p.textSize(14);
+    p.textAlign(p.RIGHT, p.TOP);
+    if (totalNet >= 0) p.fill(110, 210, 130);
+    else p.fill(240, 140, 120);
+    p.text(`Next turn ${nextPool} (${totalNet >= 0 ? "+" : ""}${totalNet})`, bx + bw - 12, quotaY + 30);
+    p.fill(240, 110, 90);
+    p.text(`Quota ${G.quota} by turn ${G.turnsPerRound}`, bx + bw - 12, quotaY + 48);
+
+    // The bar's scale leaves room past the larger of the quota and the yield, so overshooting stays visible.
+    const barX = bx + 16;
+    const barW = bw - 32;
+    const barY = quotaY + 76;
+    const barH = 14;
+    const scale = Math.max(G.quota, G.pool, nextPool, 1) * 1.12;
+    const heldW = barW * Math.max(0, Math.min(1, G.pool / scale));
+    const nextW = barW * Math.max(0, Math.min(1, nextPool / scale));
+    p.fill(45, 55, 72);
+    p.rect(barX, barY, barW, barH, 4);
+    if (nextW > heldW) {
+      p.fill(110, 210, 130, 140);
+      p.rect(barX, barY, nextW, barH, 4);
+    }
+    if (met) p.fill(110, 210, 130);
+    else p.fill(90, 170, 250);
+    p.rect(barX, barY, heldW, barH, 4);
+    if (nextW < heldW) {
+      p.fill(240, 96, 78, 170);
+      p.rect(barX + nextW, barY, heldW - nextW, barH);
+    }
+    const quotaX = barX + barW * (G.quota / scale);
+    p.stroke(240, 96, 78);
+    p.strokeWeight(3);
+    p.line(quotaX, barY - 5, quotaX, barY + barH + 5);
+    p.noStroke();
 
     // Stats row: turn, round, and the number of settlements.
     const cellW = (bw - 16) / 3;
