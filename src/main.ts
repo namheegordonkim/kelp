@@ -4,10 +4,10 @@ declare const BUILD_ID: string;
 
 // Card definitions. Playing a card pays its cost from the global pool immediately.
 const CARDS: Record<string, { cost: number; short: string; text: string }> = {
-  Farm: { cost: 2, short: "Develop a plain", text: "Develops the plain this card came from by 1 level: every settlement around that plain gains +1 yield per turn." },
-  Fish: { cost: 2, short: "Develop water", text: "Develops the lake or sea hex this card came from by 1 level: every settlement around it gains +1 yield per turn." },
-  Mine: { cost: 2, short: "Develop a mountain", text: "Develops the mountain this card came from by 1 level: every settlement around it gains +1 yield per turn." },
-  Lumber: { cost: 2, short: "Develop a forest", text: "Develops the forest this card came from by 1 level: every settlement around it gains +1 yield per turn." },
+  Farm: { cost: 1, short: "Develop a plain", text: "Develops the plain this card came from by 1 level: every settlement around that plain gains +1 yield per turn." },
+  Fish: { cost: 1, short: "Develop water", text: "Develops the lake or sea hex this card came from by 1 level: every settlement around it gains +1 yield per turn." },
+  Mine: { cost: 1, short: "Develop a mountain", text: "Develops the mountain this card came from by 1 level: every settlement around it gains +1 yield per turn." },
+  Lumber: { cost: 1, short: "Develop a forest", text: "Develops the forest this card came from by 1 level: every settlement around it gains +1 yield per turn." },
   Mill: { cost: 4, short: "+1 per 3 plain levels", text: "Permanent: +1 yield per turn for every 3 development levels on the plains around this settlement." },
   House: { cost: 2, short: "+1 population", text: "+1 population now: one more card each turn, and one more yield consumed each turn." },
   Granary: { cost: 3, short: "Growth +2", text: "Permanent: population grows by 2 instead of 1 at the end of a round. One per settlement." },
